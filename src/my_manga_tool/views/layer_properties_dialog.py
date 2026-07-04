@@ -230,6 +230,10 @@ class LayerPropertiesDialog(QDialog):
             row = self._style_rows.get(style.id)
             if row is not None:
                 row.sync_style(style)
+            page_index = self._page_indexes.get(style.id)
+            page = self._stack.widget(page_index) if page_index is not None else None
+            if isinstance(page, StrokeStylePage):
+                page.sync_style(style)
 
     def eventFilter(self, watched: object, event: QEvent) -> bool:  # noqa: N802 - Qt override.
         if watched is self._title_bar:
@@ -714,7 +718,7 @@ class StrokeStylePage(QFrame):
         dialog.activateWindow()
 
     def _apply_gradient_preview(self, gradient: GradientValue) -> None:
-        self._set_gradient(gradient, immediate=False)
+        self._set_gradient(gradient, immediate=True)
 
     def _apply_gradient_saved(self, gradient: GradientValue) -> None:
         self._set_gradient(gradient, immediate=True)
@@ -724,10 +728,30 @@ class StrokeStylePage(QFrame):
 
     def _set_gradient(self, gradient: GradientValue, immediate: bool) -> None:
         self._gradient = gradient.copy()
+        self._settings["fill_type"] = "gradient"
         self._settings["gradient"] = self._gradient.to_dict()
         self._sync_ui_labels()
         self._preview.set_settings(self._settings)
         self._emit_settings(immediate=immediate)
+
+    def sync_style(self, style: LayerStyle) -> None:
+        if self._gradient_dialog is not None and self._gradient_dialog.isVisible():
+            return
+
+        next_settings = self._normalized_settings(style)
+        if next_settings == self._settings:
+            return
+
+        self._updating = True
+        self._settings = next_settings
+        self._gradient = gradient_from_settings(self._settings)
+        self._opacity_slider.setValue(int(self._settings["opacity"]))
+        self._fill_type.setCurrentIndex(self._fill_type.findData(self._settings["fill_type"]))
+        self._position.setCurrentIndex(self._position.findData(self._settings["position"]))
+        self._size_slider.setValue(self._size_to_slider(int(self._settings["size"])))
+        self._updating = False
+        self._sync_ui_labels()
+        self._preview.set_settings(self._settings)
 
     def _clear_gradient_dialog(self) -> None:
         self._gradient_dialog = None

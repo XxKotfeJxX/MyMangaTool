@@ -253,6 +253,7 @@ class GradientPickerDialog(QDialog):
 
     def accept(self) -> None:  # noqa: N802 - Qt override.
         self._saving = True
+        self._flush_preview()
         self.saved.emit(self._draft.copy())
         super().accept()
 
@@ -578,6 +579,11 @@ class GradientPickerDialog(QDialog):
 
     def _emit_preview(self) -> None:
         self.preview_changed.emit(self._draft.copy())
+
+    def _flush_preview(self) -> None:
+        if self._preview_timer.isActive():
+            self._preview_timer.stop()
+        self._emit_preview()
 
     def _append_history_state(self) -> None:
         current = self._draft.copy()
