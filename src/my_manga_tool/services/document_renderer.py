@@ -4,8 +4,8 @@ from dataclasses import dataclass
 from functools import lru_cache
 from math import ceil, cos, radians, sin
 
-from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, Qt
-from PySide6.QtGui import QBitmap, QColor, QImage, QPainter, QRegion
+from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt
+from PySide6.QtGui import QBitmap, QColor, QImage, QPainter, QPainterPath, QPainterPathStroker, QRegion
 
 from ..models.document import DocumentModel
 from ..models.gradient import gradient_from_settings
@@ -221,14 +221,14 @@ class DocumentRenderer:
 
         base = self._expanded_image(image, padding)
         result = base.copy()
-        self._paint_style_effects(result, base, layer, blend_with_base=True)
+        self._paint_style_effects(result, base, layer, padding, blend_with_base=True)
         return result
 
     def _style_effects_image(self, layer: LayerModel, image: QImage, padding: int) -> QImage:
         base = self._expanded_image(image, padding)
         effects = QImage(base.size(), QImage.Format.Format_ARGB32_Premultiplied)
         effects.fill(Qt.GlobalColor.transparent)
-        self._paint_style_effects(effects, base, layer, blend_with_base=False)
+        self._paint_style_effects(effects, base, layer, padding, blend_with_base=False)
         return effects
 
     def _paint_style_effects(
@@ -236,6 +236,7 @@ class DocumentRenderer:
         target: QImage,
         base: QImage,
         layer: LayerModel,
+        padding: int,
         blend_with_base: bool,
     ) -> None:
         styles = self._visible_enabled_styles(layer)
@@ -251,7 +252,7 @@ class DocumentRenderer:
                 else:
                     self._paint_overlay_effect_image(painter, base, style)
                 continue
-            effect = self._style_effect_image(base, style)
+            effect = self._style_effect_image(base, style, layer, padding)
             if effect is not None and not effect.isNull():
                 painter.drawImage(0, 0, effect)
         painter.end()
@@ -286,12 +287,20 @@ class DocumentRenderer:
         painter.drawImage(0, 0, effect)
         painter.restore()
 
-    def _style_effect_image(self, base: QImage, style: LayerStyle) -> QImage | None:
+    def _style_effect_image(
+        self,
+        base: QImage,
+        style: LayerStyle,
+        layer: LayerModel,
+        padding: int,
+    ) -> QImage | None:
         if style.kind == LayerStyleKind.COLOR_OVERLAY:
             return self._overlay_fill_effect_image(base, style)
         if style.kind == LayerStyleKind.GRADIENT_OVERLAY:
             return self._overlay_fill_effect_image(base, style)
         if style.kind == LayerStyleKind.STROKE:
+            if layer.kind == "text" and layer.text is not None and layer.clip_path is None:
+                return self._text_stroke_effect_image(layer, base, style, padding)
             return self._stroke_effect_image(base, style)
         return None
 
@@ -423,6 +432,73 @@ class DocumentRenderer:
         painter.drawImage(0, 0, stroke)
         painter.end()
         return result
+
+    def _text_stroke_effect_image(
+        self,
+        layer: LayerModel,
+        image: QImage,
+        style: LayerStyle,
+        padding: int,
+    ) -> QImage:
+        size = max(0, min(500, int(style.settings.get("size", 3))))
+        opacity = max(0.0, min(1.0, float(style.settings.get("opacity", 100)) / 100.0))
+        if size <= 0 or opacity <= 0 or layer.text is None:
+            effect = QImage(image.size(), QImage.Format.Format_ARGB32_Premultiplied)
+            effect.fill(Qt.GlobalColor.transparent)
+            return effect
+
+        source_size = QSize(
+            max(1, image.width() - padding * 2),
+            max(1, image.height() - padding * 2),
+        )
+        text_path = self._text_engine.render_path(layer.text, source_size)
+        if text_path.isEmpty():
+            effect = QImage(image.size(), QImage.Format.Format_ARGB32_Premultiplied)
+            effect.fill(Qt.GlobalColor.transparent)
+            return effect
+        text_path.translate(padding, padding)
+
+        position = str(style.settings.get("position", "outside"))
+        stroke_path = self._text_stroke_outline_path(text_path, size, position)
+        if stroke_path.isEmpty():
+            effect = QImage(image.size(), QImage.Format.Format_ARGB32_Premultiplied)
+            effect.fill(Qt.GlobalColor.transparent)
+            return effect
+
+        mask = QImage(image.size(), QImage.Format.Format_ARGB32_Premultiplied)
+        mask.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(mask)
+        self._configure_painter(painter)
+        painter.fillPath(stroke_path, QColor("#ffffff"))
+        if position == "outside":
+            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationOut)
+            painter.fillPath(text_path, QColor("#ffffff"))
+        elif position == "inside":
+            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
+            painter.fillPath(text_path, QColor("#ffffff"))
+        painter.end()
+
+        style_bounds = stroke_path.boundingRect().intersected(QRectF(image.rect())).adjusted(-0.5, -0.5, 0.5, 0.5)
+        stroke = self._filled_alpha_mask(mask, style, style_bounds)
+        result = QImage(image.size(), QImage.Format.Format_ARGB32_Premultiplied)
+        result.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(result)
+        painter.setOpacity(opacity)
+        painter.drawImage(0, 0, stroke)
+        painter.end()
+        return result
+
+    def _text_stroke_outline_path(self, text_path: QPainterPath, size: int, position: str) -> QPainterPath:
+        stroker = QPainterPathStroker()
+        stroker.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        stroker.setCapStyle(Qt.PenCapStyle.RoundCap)
+
+        if position == "center":
+            stroker.setWidth(float(size))
+            return stroker.createStroke(text_path)
+
+        stroker.setWidth(float(size * 2))
+        return stroker.createStroke(text_path)
 
     def _alpha_mask_image(self, image: QImage) -> QImage:
         mask = QImage(image.size(), QImage.Format.Format_ARGB32_Premultiplied)

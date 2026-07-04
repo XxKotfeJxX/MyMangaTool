@@ -1,12 +1,13 @@
 from __future__ import annotations
 
-from PySide6.QtCore import QRectF, QSize, Qt
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt
 from PySide6.QtGui import (
     QColor,
     QFont,
     QFontDatabase,
     QImage,
     QPainter,
+    QPainterPath,
     QTextBlockFormat,
     QTextCharFormat,
     QTextCursor,
@@ -30,6 +31,9 @@ from ..models.text import (
 
 class TextEngine:
     _loaded_font_families: dict[str, str] = {}
+
+    def __init__(self) -> None:
+        self._path_cache: dict[tuple[object, ...], QPainterPath] = {}
 
     def create_text_layer(
         self,
@@ -98,6 +102,39 @@ class TextEngine:
         document.drawContents(painter, QRectF(0, 0, width, height))
         painter.end()
         return image
+
+    def render_path(self, text_data: TextLayerData, target_size: QSize) -> QPainterPath:
+        size = QSize(max(1, target_size.width()), max(1, target_size.height()))
+        key = ("path",) + self._cache_key(text_data, size)
+        cached = self._path_cache.get(key)
+        if cached is not None:
+            return QPainterPath(cached)
+
+        width = size.width()
+        document = self._build_document(text_data, width)
+        path = QPainterPath()
+        font = self._font(text_data)
+        layout = document.documentLayout()
+        block = document.begin()
+
+        while block.isValid():
+            block_rect = layout.blockBoundingRect(block)
+            block_text = block.text()
+            text_layout = block.layout()
+            for index in range(text_layout.lineCount()):
+                line = text_layout.lineAt(index)
+                text = block_text[line.textStart() : line.textStart() + line.textLength()]
+                if not text:
+                    continue
+                baseline = block_rect.topLeft() + line.position() + QPointF(0, line.ascent())
+                path.addText(baseline, font, text)
+            block = block.next()
+
+        path.setFillRule(Qt.FillRule.WindingFill)
+        self._path_cache[key] = QPainterPath(path)
+        if len(self._path_cache) > 32:
+            self._path_cache.pop(next(iter(self._path_cache)))
+        return path
 
     def _build_document(self, text_data: TextLayerData, width: int) -> QTextDocument:
         document = QTextDocument()
