@@ -211,6 +211,9 @@ class ApplicationController(QObject):
     def delete_layer_style(self, layer_id: str, style_id: str) -> None:
         self._documents.delete_layer_style(layer_id, style_id)
 
+    def reorder_layer_style(self, layer_id: str, style_id: str, target_index: int) -> None:
+        self._documents.reorder_layer_style(layer_id, style_id, target_index)
+
     def set_layer_styles_visible(self, layer_id: str, visible: bool) -> None:
         self._documents.set_layer_styles_visible(layer_id, visible)
 

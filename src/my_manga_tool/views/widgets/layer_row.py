@@ -114,20 +114,20 @@ class LayerRow(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         rect = QRectF(1, 1, width - 2, height - 2)
         painter.setPen(QPen(QColor("#36c28f"), 1.4))
-        painter.setBrush(QColor("#18231f"))
+        painter.setBrush(QColor(24, 35, 31, 184))
         painter.drawRoundedRect(rect, 4, 4)
 
-        painter.setPen(QColor("#dce3ea"))
+        painter.setPen(QColor(220, 227, 234, 210))
         painter.setFont(QFont("Segoe UI", 9, QFont.Weight.DemiBold))
         painter.drawText(QRectF(38, 7, width - 78, 18), Qt.AlignmentFlag.AlignLeft, self._layer.name)
-        painter.setPen(QColor("#8793a0"))
+        painter.setPen(QColor(135, 147, 160, 205))
         painter.setFont(QFont("Segoe UI", 8))
         painter.drawText(QRectF(width - 50, 7, 42, 18), Qt.AlignmentFlag.AlignRight, f"{round(self._layer.opacity * 100)}%")
 
-        painter.setPen(QColor("#aeb8c4"))
+        painter.setPen(QColor(174, 184, 196, 210))
         painter.drawEllipse(QRectF(13, 13, 11, 7))
         if self._active_styles(self._layer) and height > self.BASE_HEIGHT:
-            painter.setPen(QColor("#9faab6"))
+            painter.setPen(QColor(159, 170, 182, 205))
             painter.drawText(QRectF(42, 35, width - 50, 18), Qt.AlignmentFlag.AlignLeft, "Стилі шару")
         painter.end()
         return pixmap

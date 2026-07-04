@@ -324,6 +324,22 @@ class DocumentController(QObject):
         self.layer_changed.emit(layer)
         self.document_changed.emit(self._document)
 
+    def reorder_layer_style(self, layer_id: str, style_id: str, target_index: int) -> None:
+        if self._document is None:
+            return
+
+        layer = self._edit_service.reorder_layer_style(
+            self._document,
+            layer_id,
+            style_id,
+            target_index,
+        )
+        if layer is None:
+            return
+
+        self.layer_changed.emit(layer)
+        self.document_changed.emit(self._document)
+
     def set_layer_styles_visible(self, layer_id: str, visible: bool) -> None:
         if self._document is None:
             return

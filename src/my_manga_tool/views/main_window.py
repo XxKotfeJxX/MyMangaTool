@@ -410,6 +410,9 @@ class MainWindow(QMainWindow):
                 self._controller.update_layer_style_settings
             )
             self._layer_properties_dialog.style_delete_dropped.connect(self._controller.delete_layer_style)
+            self._layer_properties_dialog.style_reorder_requested.connect(
+                self._controller.reorder_layer_style
+            )
 
         self._layer_properties_dialog.set_layer(layer, style_id, force_properties=style_id is None)
         if not self._layer_properties_dialog.isVisible():

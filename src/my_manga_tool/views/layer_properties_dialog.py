@@ -91,11 +91,94 @@ class JumpSlider(QSlider):
         self.setValue(value)
 
 
+class StyleTabsBody(QWidget):
+    style_reorder_requested = Signal(str, str, int)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("LayerPropertiesTabsBody")
+        self.setAcceptDrops(True)
+        self._style_rows: list[StyleTabRow] = []
+        self._drop_index: int | None = None
+
+    def set_style_rows(self, rows: list["StyleTabRow"]) -> None:
+        self._style_rows = rows
+        self._clear_drop_indicator()
+
+    def dragEnterEvent(self, event) -> None:  # noqa: N802 - Qt override.
+        if event.mimeData().hasFormat(STYLE_MIME_TYPE):
+            event.acceptProposedAction()
+            return
+        super().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event) -> None:  # noqa: N802 - Qt override.
+        if event.mimeData().hasFormat(STYLE_MIME_TYPE):
+            self._set_drop_indicator(self._drop_index_at(event.position().toPoint()))
+            event.acceptProposedAction()
+            return
+        super().dragMoveEvent(event)
+
+    def dropEvent(self, event) -> None:  # noqa: N802 - Qt override.
+        if event.mimeData().hasFormat(STYLE_MIME_TYPE):
+            payload = bytes(event.mimeData().data(STYLE_MIME_TYPE)).decode("utf-8")
+            layer_id, style_id = payload.split(":", 1)
+            self.style_reorder_requested.emit(layer_id, style_id, self._drop_index_at(event.position().toPoint()))
+            self._clear_drop_indicator()
+            event.acceptProposedAction()
+            return
+        super().dropEvent(event)
+
+    def dragLeaveEvent(self, event) -> None:  # noqa: N802 - Qt override.
+        self._clear_drop_indicator()
+        super().dragLeaveEvent(event)
+
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt override.
+        super().paintEvent(event)
+        if self._drop_index is None or not self._style_rows:
+            return
+
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        y = self._drop_indicator_y(self._drop_index)
+        painter.setPen(QPen(QColor("#36c28f"), 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        painter.drawLine(8, y, self.width() - 8, y)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#36c28f"))
+        painter.drawEllipse(3, y - 3, 6, 6)
+        painter.end()
+
+    def _drop_index_at(self, position: QPoint) -> int:
+        for index, row in enumerate(self._style_rows):
+            if position.y() <= row.geometry().center().y():
+                return index
+        return len(self._style_rows)
+
+    def _drop_indicator_y(self, index: int) -> int:
+        if index <= 0:
+            return self._style_rows[0].geometry().top()
+        if index >= len(self._style_rows):
+            return self._style_rows[-1].geometry().bottom() + 1
+        return self._style_rows[index].geometry().top()
+
+    def _set_drop_indicator(self, index: int) -> None:
+        if self._drop_index == index:
+            return
+        self._drop_index = index
+        self.update()
+
+    def _clear_drop_indicator(self) -> None:
+        if self._drop_index is None:
+            return
+        self._drop_index = None
+        self.update()
+
+
 class LayerPropertiesDialog(QDialog):
     style_add_requested = Signal(str, str)
     style_enabled_changed = Signal(str, str, bool)
     style_settings_changed = Signal(str, str, object)
     style_delete_dropped = Signal(str, str)
+    style_reorder_requested = Signal(str, str, int)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -132,8 +215,14 @@ class LayerPropertiesDialog(QDialog):
         title_layout.addWidget(self._title, 1)
         title_layout.addWidget(close)
 
-        self._tabs_body = QWidget(self)
-        self._tabs_body.setObjectName("LayerPropertiesTabsBody")
+        self._tabs_body = StyleTabsBody(self)
+        self._tabs_body.style_reorder_requested.connect(
+            lambda layer_id, style_id, target_index: self.style_reorder_requested.emit(
+                layer_id,
+                style_id,
+                target_index,
+            )
+        )
         self._tabs_layout = QVBoxLayout(self._tabs_body)
         self._tabs_layout.setContentsMargins(0, 0, 0, 0)
         self._tabs_layout.setSpacing(4)
@@ -232,7 +321,7 @@ class LayerPropertiesDialog(QDialog):
                 row.sync_style(style)
             page_index = self._page_indexes.get(style.id)
             page = self._stack.widget(page_index) if page_index is not None else None
-            if isinstance(page, StrokeStylePage):
+            if isinstance(page, StrokeStylePage | ColorOverlayStylePage):
                 page.sync_style(style)
 
     def eventFilter(self, watched: object, event: QEvent) -> bool:  # noqa: N802 - Qt override.
@@ -261,21 +350,23 @@ class LayerPropertiesDialog(QDialog):
         self._stack.addWidget(self._build_properties_page())
         self._page_indexes["properties"] = 0
 
-        for kind in STYLE_KINDS:
-            styles = layer.styles.by_kind(kind)
-            if not styles:
-                continue
+        style_rows: list[StyleTabRow] = []
+        style_counts: dict[LayerStyleKind, int] = {}
+        for style in layer.styles.styles:
+            style_counts[style.kind] = style_counts.get(style.kind, 0) + 1
+            index = style_counts[style.kind]
+            row = StyleTabRow(layer.id, style, index, self._tabs_body)
+            row.clicked.connect(self._select_style)
+            row.enabled_changed.connect(self.style_enabled_changed)
+            self._tabs_layout.addWidget(row)
+            self._style_rows[style.id] = row
+            style_rows.append(row)
 
-            for index, style in enumerate(styles, start=1):
-                row = StyleTabRow(layer.id, style, index, self._tabs_body)
-                row.clicked.connect(self._select_style)
-                row.enabled_changed.connect(self.style_enabled_changed)
-                self._tabs_layout.addWidget(row)
-                self._style_rows[style.id] = row
+            page = self._build_style_page(layer, style, index)
+            self._stack.addWidget(page)
+            self._page_indexes[style.id] = self._stack.count() - 1
 
-                page = self._build_style_page(layer, style, index)
-                self._stack.addWidget(page)
-                self._page_indexes[style.id] = self._stack.count() - 1
+        self._tabs_body.set_style_rows(style_rows)
 
         self._tabs_layout.addStretch(1)
 
@@ -311,6 +402,16 @@ class LayerPropertiesDialog(QDialog):
     def _build_style_page(self, layer: LayerModel, style: LayerStyle, index: int) -> QWidget:
         if style.kind == LayerStyleKind.STROKE:
             page = StrokeStylePage(style, index, self)
+            page.settings_changed.connect(
+                lambda settings, style_id=style.id: self.style_settings_changed.emit(
+                    layer.id,
+                    style_id,
+                    settings,
+                )
+            )
+            return page
+        if style.kind == LayerStyleKind.COLOR_OVERLAY:
+            page = ColorOverlayStylePage(style, index, self)
             page.settings_changed.connect(
                 lambda settings, style_id=style.id: self.style_settings_changed.emit(
                     layer.id,
@@ -468,8 +569,13 @@ class StyleTabRow(QFrame):
         payload = f"{self._layer_id}:{self._style.id}".encode("utf-8")
         mime.setData(STYLE_MIME_TYPE, QByteArray(payload))
 
-        pixmap = self.grab()
+        row_pixmap = self.grab()
+        pixmap = QPixmap(row_pixmap.size())
+        pixmap.fill(Qt.GlobalColor.transparent)
         painter = QPainter(pixmap)
+        painter.setOpacity(0.72)
+        painter.drawPixmap(0, 0, row_pixmap)
+        painter.setOpacity(1.0)
         painter.setPen(QPen(QColor("#36c28f"), 1.4))
         painter.drawRoundedRect(pixmap.rect().adjusted(1, 1, -2, -2), 4, 4)
         painter.end()
@@ -806,6 +912,175 @@ class StrokePreview(QWidget):
         pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
         painter.strokePath(path, pen)
         painter.fillPath(path, QColor("#f7fbff"))
+        painter.end()
+
+
+class ColorOverlayStylePage(QFrame):
+    settings_changed = Signal(object)
+
+    def __init__(self, style: LayerStyle, index: int, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("LayerPropertiesPage")
+        self._updating = True
+        self._settings = self._normalized_settings(style)
+        self._dragging_slider = False
+        self._emit_timer = QTimer(self)
+        self._emit_timer.setSingleShot(True)
+        self._emit_timer.timeout.connect(self._emit_settings_now)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(12)
+
+        title = QLabel(f"{STYLE_LABELS[LayerStyleKind.COLOR_OVERLAY]} {index}", self)
+        title.setObjectName("LayerPropertiesSectionTitle")
+
+        self._preview = ColorOverlayPreview(self)
+        self._preview.setFixedHeight(96)
+        self._preview.set_settings(self._settings)
+
+        self._opacity_value = QLabel("", self)
+        self._opacity_value.setObjectName("LayerPropertiesValue")
+        opacity_row, self._opacity_slider = self._slider_with_value("РќРµРїСЂРѕР·РѕСЂС–СЃС‚СЊ", 0, 100, self)
+        self._opacity_slider.setValue(int(self._settings["opacity"]))
+
+        self._color_button = QPushButton(self)
+        self._color_button.setObjectName("StrokeColorButton")
+        self._color_button.clicked.connect(self._pick_color)
+
+        layout.addWidget(title)
+        layout.addWidget(self._preview)
+        layout.addWidget(opacity_row)
+        layout.addWidget(self._color_button)
+        layout.addStretch(1)
+
+        self._sync_ui_labels()
+        self._opacity_slider.sliderPressed.connect(self._begin_slider_drag)
+        self._opacity_slider.valueChanged.connect(lambda _value: self._on_controls_changed())
+        self._opacity_slider.sliderReleased.connect(self._finish_slider_drag)
+        self._updating = False
+
+    def _slider_with_value(self, label: str, minimum: int, maximum: int, parent: QWidget) -> tuple[QWidget, QSlider]:
+        container = QWidget(parent)
+        layout = QVBoxLayout(container)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(5)
+        header = QHBoxLayout()
+        header.addWidget(QLabel(label, container))
+        header.addStretch(1)
+        header.addWidget(self._opacity_value)
+        slider = JumpSlider(Qt.Orientation.Horizontal, container)
+        slider.setRange(minimum, maximum)
+        layout.addLayout(header)
+        layout.addWidget(slider)
+        return container, slider
+
+    def _pick_color(self) -> None:
+        color = QColorDialog.getColor(QColor(str(self._settings["color"])), self, "РљРѕР»С–СЂ РїРµСЂРµРєСЂРёС‚С‚СЏ")
+        if not color.isValid():
+            return
+        self._settings["color"] = color.name()
+        self._emit_settings(immediate=True)
+
+    def _on_controls_changed(self) -> None:
+        if self._updating:
+            return
+        next_settings = {
+            "opacity": self._opacity_slider.value(),
+            "color": self._settings.get("color", "#36c28f"),
+        }
+        if next_settings == self._settings:
+            return
+        self._settings.update(next_settings)
+        self._emit_settings()
+
+    def _emit_settings(self, immediate: bool = False) -> None:
+        self._sync_ui_labels()
+        self._preview.set_settings(self._settings)
+        if immediate:
+            self._emit_timer.stop()
+            self._emit_settings_now()
+            return
+        if not self._emit_timer.isActive():
+            delay = STYLE_DRAG_UPDATE_THROTTLE_MS if self._dragging_slider else STYLE_UPDATE_THROTTLE_MS
+            self._emit_timer.start(delay)
+
+    def _emit_settings_now(self) -> None:
+        self.settings_changed.emit(dict(self._settings))
+
+    def _begin_slider_drag(self) -> None:
+        self._dragging_slider = True
+
+    def _finish_slider_drag(self) -> None:
+        self._dragging_slider = False
+        self._emit_settings(immediate=True)
+
+    def _sync_ui_labels(self) -> None:
+        self._opacity_value.setText(f"{int(self._settings['opacity'])}%")
+        color = QColor(str(self._settings["color"]))
+        if not color.isValid():
+            color = QColor("#36c28f")
+            self._settings["color"] = color.name()
+        self._color_button.setText(color.name())
+        self._color_button.setStyleSheet(
+            f"background: {color.name()}; color: #f4f7f9; border: 1px solid #44505c; border-radius: 5px;"
+        )
+
+    def sync_style(self, style: LayerStyle) -> None:
+        next_settings = self._normalized_settings(style)
+        if next_settings == self._settings:
+            return
+        self._updating = True
+        self._settings = next_settings
+        self._opacity_slider.setValue(int(self._settings["opacity"]))
+        self._updating = False
+        self._sync_ui_labels()
+        self._preview.set_settings(self._settings)
+
+    def _normalized_settings(self, style: LayerStyle) -> dict[str, object]:
+        return {
+            "opacity": int(style.settings.get("opacity", 100)),
+            "color": str(style.settings.get("color", "#36c28f")),
+        }
+
+
+class ColorOverlayPreview(QWidget):
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("StrokePreview")
+        self._settings: dict[str, object] = {}
+
+    def set_settings(self, settings: dict[str, object]) -> None:
+        self._settings = dict(settings)
+        self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt override.
+        del event
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.fillRect(self.rect(), QColor("#11161b"))
+
+        content = QRectF(24, 18, max(24, self.width() - 48), max(24, self.height() - 36))
+        path = QPainterPath()
+        path.addRoundedRect(content, 7, 7)
+
+        painter.save()
+        painter.setClipPath(path)
+        painter.fillRect(QRectF(content.left(), content.top(), content.width() / 2, content.height()), QColor("#f4f7f9"))
+        painter.fillRect(
+            QRectF(content.center().x(), content.top(), content.width() / 2, content.height()),
+            QColor("#111111"),
+        )
+        color = QColor(str(self._settings.get("color", "#36c28f")))
+        if not color.isValid():
+            color = QColor("#36c28f")
+        color.setAlphaF(max(0.0, min(1.0, float(self._settings.get("opacity", 100)) / 100.0)))
+        painter.fillRect(content, color)
+        painter.restore()
+
+        painter.setPen(QPen(QColor("#44505c"), 1.0))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRoundedRect(content, 7, 7)
         painter.end()
 
 

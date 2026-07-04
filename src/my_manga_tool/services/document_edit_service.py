@@ -163,9 +163,8 @@ class DocumentEditService:
         if layer is None or not layer.styles.can_add(kind):
             return None
 
-        layer.styles.styles.append(
-            LayerStyle(kind=kind, enabled=True, settings=self._default_layer_style_settings(kind))
-        )
+        style = LayerStyle(kind=kind, enabled=True, settings=self._default_layer_style_settings(kind))
+        layer.styles.styles.insert(self._style_insert_index(layer, kind), style)
         return layer
 
     def set_layer_style_kind_enabled(
@@ -237,6 +236,31 @@ class DocumentEditService:
         before = len(layer.styles.styles)
         layer.styles.styles = [style for style in layer.styles.styles if style.id != style_id]
         return layer if len(layer.styles.styles) != before else None
+
+    def reorder_layer_style(
+        self,
+        document: DocumentModel,
+        layer_id: str,
+        style_id: str,
+        target_index: int,
+    ) -> LayerModel | None:
+        layer = document.layer_by_id(layer_id)
+        if layer is None:
+            return None
+
+        source_index = next(
+            (index for index, style in enumerate(layer.styles.styles) if style.id == style_id),
+            None,
+        )
+        if source_index is None:
+            return None
+
+        style = layer.styles.styles.pop(source_index)
+        if source_index < target_index:
+            target_index -= 1
+        target_index = max(0, min(target_index, len(layer.styles.styles)))
+        layer.styles.styles.insert(target_index, style)
+        return layer
 
     def set_layer_styles_visible(
         self,
@@ -325,6 +349,25 @@ class DocumentEditService:
         if kind == LayerStyleKind.DROP_SHADOW:
             return {"opacity": 75, "color": "#000000", "distance": 12, "size": 12, "angle": 135}
         return {"opacity": 100}
+
+    def _style_insert_index(self, layer: LayerModel, kind: LayerStyleKind) -> int:
+        same_kind_indexes = [
+            index for index, style in enumerate(layer.styles.styles)
+            if style.kind == kind
+        ]
+        if same_kind_indexes:
+            return same_kind_indexes[-1] + 1
+
+        try:
+            kind_order = DEFAULT_LAYER_STYLE_KINDS.index(kind)
+        except ValueError:
+            return len(layer.styles.styles)
+
+        later_kinds = set(DEFAULT_LAYER_STYLE_KINDS[kind_order + 1 :])
+        for index, style in enumerate(layer.styles.styles):
+            if style.kind in later_kinds:
+                return index
+        return len(layer.styles.styles)
 
     def _create_selection_shaped_layer(self, document: DocumentModel) -> LayerModel:
         selection = document.selection
