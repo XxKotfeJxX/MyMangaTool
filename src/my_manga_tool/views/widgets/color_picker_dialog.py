@@ -1,8 +1,20 @@
 from __future__ import annotations
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QKeySequence, QLinearGradient, QMouseEvent, QPainter, QPen, QShortcut
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import (
+    QColor,
+    QCursor,
+    QGuiApplication,
+    QKeySequence,
+    QLinearGradient,
+    QMouseEvent,
+    QPainter,
+    QPen,
+    QPixmap,
+    QShortcut,
+)
 from PySide6.QtWidgets import (
+    QApplication,
     QComboBox,
     QDialog,
     QGridLayout,
@@ -24,12 +36,13 @@ class GradientColorPickerDialog(QDialog):
     preview_changed = Signal(object)
     saved = Signal(object)
     canceled = Signal(object)
+    _active_dialog: "GradientColorPickerDialog | None" = None
 
     def __init__(self, color: QColor, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("GradientColorPickerDialog")
         self.setWindowFlags(Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint)
-        self.setWindowModality(Qt.WindowModality.WindowModal)
+        self.setWindowModality(Qt.WindowModality.NonModal)
         self.setMinimumSize(460, 360)
         self.resize(520, 390)
 
@@ -44,6 +57,8 @@ class GradientColorPickerDialog(QDialog):
         self._history_timer.setSingleShot(True)
         self._history_timer.timeout.connect(self._append_history_state)
         self._hue, self._saturation, self._value = self._hsv_from_color(color)
+        self._sampling_installed = False
+        self._cursor_overridden = False
 
         title = QLabel("Вибір кольору", self)
         title.setObjectName("GradientColorPickerTitle")
@@ -131,6 +146,13 @@ class GradientColorPickerDialog(QDialog):
 
         self._sync_widgets()
 
+    @classmethod
+    def active_dialog(cls) -> "GradientColorPickerDialog | None":
+        dialog = cls._active_dialog
+        if dialog is not None and dialog.isVisible():
+            return dialog
+        return None
+
     def accept(self) -> None:  # noqa: N802 - Qt override.
         self._saved = True
         self._flush_history()
@@ -141,8 +163,105 @@ class GradientColorPickerDialog(QDialog):
         self.canceled.emit(QColor(self._original))
         super().reject()
 
+    def showEvent(self, event) -> None:  # noqa: N802 - Qt override.
+        super().showEvent(event)
+        GradientColorPickerDialog._active_dialog = self
+        self._install_sampling_filter()
+
+    def done(self, result: int) -> None:  # noqa: N802 - Qt override.
+        self._remove_sampling_filter()
+        if GradientColorPickerDialog._active_dialog is self:
+            GradientColorPickerDialog._active_dialog = None
+        super().done(result)
+
+    def eventFilter(self, watched: object, event: QEvent) -> bool:  # noqa: N802 - Qt override.
+        del watched
+        if event.type() not in (QEvent.Type.MouseMove, QEvent.Type.MouseButtonPress):
+            return False
+
+        global_pos = self._event_global_pos(event)
+        if global_pos is None:
+            return False
+        if self._is_inside_dialog(global_pos):
+            self._set_sampling_cursor(False)
+            return False
+
+        self._set_sampling_cursor(True)
+        if event.type() == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+            color = self._sample_screen_color(global_pos)
+            if color is not None:
+                self._set_from_color(color)
+                event.accept()
+                return True
+        return False
+
     def color(self) -> QColor:
         return QColor(self._current)
+
+    def _install_sampling_filter(self) -> None:
+        if self._sampling_installed:
+            return
+        app = QApplication.instance()
+        if app is None:
+            return
+        app.installEventFilter(self)
+        self._sampling_installed = True
+
+    def _remove_sampling_filter(self) -> None:
+        if self._sampling_installed:
+            app = QApplication.instance()
+            if app is not None:
+                app.removeEventFilter(self)
+            self._sampling_installed = False
+        self._set_sampling_cursor(False)
+
+    def _event_global_pos(self, event: QEvent) -> QPoint | None:
+        if hasattr(event, "globalPosition"):
+            return event.globalPosition().toPoint()
+        if hasattr(event, "globalPos"):
+            return event.globalPos()
+        return None
+
+    def _is_inside_dialog(self, global_pos: QPoint) -> bool:
+        return self.frameGeometry().contains(global_pos)
+
+    def _sample_screen_color(self, global_pos: QPoint) -> QColor | None:
+        screen = QGuiApplication.screenAt(global_pos) or QGuiApplication.primaryScreen()
+        if screen is None:
+            return None
+        pixmap = screen.grabWindow(0, global_pos.x(), global_pos.y(), 1, 1)
+        if pixmap.isNull():
+            return None
+        image = pixmap.toImage()
+        if image.isNull():
+            return None
+        return QColor(image.pixel(0, 0))
+
+    def _set_sampling_cursor(self, enabled: bool) -> None:
+        if enabled == self._cursor_overridden:
+            return
+        if enabled:
+            QApplication.setOverrideCursor(self._eyedropper_cursor())
+            self._cursor_overridden = True
+            return
+        QApplication.restoreOverrideCursor()
+        self._cursor_overridden = False
+
+    def _eyedropper_cursor(self) -> QCursor:
+        pixmap = QPixmap(24, 24)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(QPen(QColor("#0d1116"), 4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        painter.drawLine(QPointF(7, 18), QPointF(18, 7))
+        painter.setPen(QPen(QColor("#f4f7f9"), 2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        painter.drawLine(QPointF(7, 18), QPointF(18, 7))
+        painter.setPen(QPen(QColor("#36c28f"), 2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        painter.drawLine(QPointF(14, 5), QPointF(20, 11))
+        painter.setBrush(QColor("#36c28f"))
+        painter.drawEllipse(QPointF(6, 19), 2.2, 2.2)
+        painter.end()
+        return QCursor(pixmap, 6, 19)
 
     def _make_rgb_fields(self) -> QWidget:
         widget = QWidget(self)

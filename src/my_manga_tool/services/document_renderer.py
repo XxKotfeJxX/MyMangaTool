@@ -5,7 +5,7 @@ from functools import lru_cache
 from math import ceil, cos, radians, sin
 
 from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, Qt
-from PySide6.QtGui import QColor, QImage, QPainter
+from PySide6.QtGui import QBitmap, QColor, QImage, QPainter, QRegion
 
 from ..models.document import DocumentModel
 from ..models.gradient import gradient_from_settings
@@ -221,17 +221,23 @@ class DocumentRenderer:
 
         base = self._expanded_image(image, padding)
         result = base.copy()
-        self._paint_style_effects(result, base, layer)
+        self._paint_style_effects(result, base, layer, blend_with_base=True)
         return result
 
     def _style_effects_image(self, layer: LayerModel, image: QImage, padding: int) -> QImage:
         base = self._expanded_image(image, padding)
         effects = QImage(base.size(), QImage.Format.Format_ARGB32_Premultiplied)
         effects.fill(Qt.GlobalColor.transparent)
-        self._paint_style_effects(effects, base, layer)
+        self._paint_style_effects(effects, base, layer, blend_with_base=False)
         return effects
 
-    def _paint_style_effects(self, target: QImage, base: QImage, layer: LayerModel) -> None:
+    def _paint_style_effects(
+        self,
+        target: QImage,
+        base: QImage,
+        layer: LayerModel,
+        blend_with_base: bool,
+    ) -> None:
         styles = self._visible_enabled_styles(layer)
         if not styles:
             return
@@ -239,16 +245,52 @@ class DocumentRenderer:
         painter = QPainter(target)
         self._configure_painter(painter)
         for style in reversed(styles):
+            if style.kind in (LayerStyleKind.COLOR_OVERLAY, LayerStyleKind.GRADIENT_OVERLAY):
+                if blend_with_base:
+                    self._paint_overlay_style_effect(painter, base, style)
+                else:
+                    self._paint_overlay_effect_image(painter, base, style)
+                continue
             effect = self._style_effect_image(base, style)
             if effect is not None and not effect.isNull():
                 painter.drawImage(0, 0, effect)
         painter.end()
 
+    def _paint_overlay_style_effect(self, painter: QPainter, base: QImage, style: LayerStyle) -> None:
+        opacity = max(0.0, min(1.0, float(style.settings.get("opacity", 100)) / 100.0))
+        if opacity <= 0:
+            return
+
+        fill = self._overlay_fill(base, style)
+        if fill is None:
+            return
+
+        painter.save()
+        painter.setClipRegion(QRegion(QBitmap.fromImage(base.createAlphaMask())))
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceAtop)
+        painter.setOpacity(opacity)
+        painter.fillRect(base.rect(), fill)
+        painter.restore()
+
+    def _paint_overlay_effect_image(self, painter: QPainter, base: QImage, style: LayerStyle) -> None:
+        opacity = max(0.0, min(1.0, float(style.settings.get("opacity", 100)) / 100.0))
+        if opacity <= 0:
+            return
+
+        effect = self._overlay_fill_effect_image(base, style)
+        if effect.isNull():
+            return
+
+        painter.save()
+        painter.setOpacity(opacity)
+        painter.drawImage(0, 0, effect)
+        painter.restore()
+
     def _style_effect_image(self, base: QImage, style: LayerStyle) -> QImage | None:
         if style.kind == LayerStyleKind.COLOR_OVERLAY:
-            return self._color_overlay_effect_image(base, style)
+            return self._overlay_fill_effect_image(base, style)
         if style.kind == LayerStyleKind.GRADIENT_OVERLAY:
-            return self._gradient_overlay_effect_image(base, style)
+            return self._overlay_fill_effect_image(base, style)
         if style.kind == LayerStyleKind.STROKE:
             return self._stroke_effect_image(base, style)
         return None
@@ -343,7 +385,7 @@ class DocumentRenderer:
             stroke_mask = self._dilated_alpha_image(source_region, size)
             painter = QPainter(stroke_mask)
             painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationOut)
-            painter.drawImage(0, 0, source_region)
+            painter.drawImage(0, 0, self._source_footprint_image(source_region))
         elif position == "center":
             outside_size, inside_size = self._center_stroke_sizes(size)
             stroke_mask = self._dilated_alpha_image(source_region, outside_size)
@@ -361,7 +403,7 @@ class DocumentRenderer:
             stroke_mask = self._dilated_alpha_image(source_region, size)
             painter = QPainter(stroke_mask)
             painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationOut)
-            painter.drawImage(0, 0, source_region)
+            painter.drawImage(0, 0, self._source_footprint_image(source_region))
         painter.end()
 
         style_bounds = self._stroke_style_bounds(content_bounds, size, position, operation_bounds)
@@ -391,6 +433,15 @@ class DocumentRenderer:
         painter.drawImage(0, 0, image)
         painter.end()
         return mask
+
+    def _source_footprint_image(self, source_mask: QImage) -> QImage:
+        footprint = QImage(source_mask.size(), QImage.Format.Format_ARGB32_Premultiplied)
+        footprint.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(footprint)
+        painter.setClipRegion(QRegion(QBitmap.fromImage(source_mask.createAlphaMask())))
+        painter.fillRect(footprint.rect(), QColor("#ffffff"))
+        painter.end()
+        return footprint
 
     def _dilated_alpha_image(self, source_mask: QImage, size: int) -> QImage:
         if size > EXACT_STROKE_RADIUS:
@@ -469,54 +520,37 @@ class DocumentRenderer:
         painter.end()
         return filled
 
-    def _color_overlay_effect_image(self, image: QImage, style: LayerStyle) -> QImage:
-        opacity = max(0.0, min(1.0, float(style.settings.get("opacity", 100)) / 100.0))
+    def _overlay_fill_effect_image(self, image: QImage, style: LayerStyle) -> QImage:
         effect = QImage(image.size(), QImage.Format.Format_ARGB32_Premultiplied)
         effect.fill(Qt.GlobalColor.transparent)
-        if opacity <= 0:
+
+        mask = self._alpha_mask_image(image)
+        fill = self._overlay_fill(image, style, mask)
+        if fill is None:
             return effect
+
+        painter = QPainter(effect)
+        painter.fillRect(effect.rect(), fill)
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
+        painter.drawImage(0, 0, mask)
+        painter.end()
+        return effect
+
+    def _overlay_fill(self, image: QImage, style: LayerStyle, mask: QImage | None = None):
+        if style.kind == LayerStyleKind.GRADIENT_OVERLAY:
+            source_mask = mask or self._alpha_mask_image(image)
+            content_bounds = self._alpha_bounds(source_mask)
+            if content_bounds is None:
+                return None
+            return self._gradient_renderer.brush_for_rect(
+                gradient_from_settings(style.settings),
+                QRectF(content_bounds).adjusted(-0.5, -0.5, 0.5, 0.5),
+            )
 
         color = QColor(str(style.settings.get("color", "#36c28f")))
         if not color.isValid():
             color = QColor("#36c28f")
-
-        mask = self._alpha_mask_image(image)
-        painter = QPainter(effect)
-        painter.setOpacity(opacity)
-        painter.fillRect(effect.rect(), color)
-        painter.setOpacity(1.0)
-        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
-        painter.drawImage(0, 0, mask)
-        painter.end()
-        return effect
-
-    def _gradient_overlay_effect_image(self, image: QImage, style: LayerStyle) -> QImage:
-        opacity = max(0.0, min(1.0, float(style.settings.get("opacity", 100)) / 100.0))
-        effect = QImage(image.size(), QImage.Format.Format_ARGB32_Premultiplied)
-        effect.fill(Qt.GlobalColor.transparent)
-        if opacity <= 0:
-            return effect
-
-        mask = self._alpha_mask_image(image)
-        content_bounds = self._alpha_bounds(mask)
-        if content_bounds is None:
-            return effect
-
-        gradient_rect = QRectF(content_bounds).adjusted(-0.5, -0.5, 0.5, 0.5)
-        painter = QPainter(effect)
-        painter.setOpacity(opacity)
-        painter.fillRect(
-            effect.rect(),
-            self._gradient_renderer.brush_for_rect(
-                gradient_from_settings(style.settings),
-                gradient_rect,
-            ),
-        )
-        painter.setOpacity(1.0)
-        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
-        painter.drawImage(0, 0, mask)
-        painter.end()
-        return effect
+        return color
 
     def _stroke_style_bounds(self, content_bounds: QRect, size: int, position: str, limit: QRect) -> QRectF:
         if position == "inside":

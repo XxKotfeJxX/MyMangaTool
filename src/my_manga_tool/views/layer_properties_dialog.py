@@ -3,10 +3,9 @@ from __future__ import annotations
 from math import expm1, log1p
 
 from PySide6.QtCore import QByteArray, QEvent, QMimeData, QPoint, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QDrag, QFont, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QColor, QDrag, QFont, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
-    QColorDialog,
     QComboBox,
     QDialog,
     QDoubleSpinBox,
@@ -29,6 +28,7 @@ from ..models.gradient import GradientValue, gradient_from_settings
 from ..models.layer_style import LayerStyle, LayerStyleKind, MAX_STYLES_PER_KIND, STYLE_LABELS
 from ..services.gradient_renderer import GradientRenderer
 from .gradient_picker_dialog import GradientPickerDialog
+from .widgets.color_picker_dialog import GradientColorPickerDialog
 from .widgets.gradient_picker_controls import GradientPreviewButton
 from .widgets.icon_factory import make_layer_action_icon
 
@@ -106,25 +106,17 @@ class StyleTabsBody(QWidget):
         self._clear_drop_indicator()
 
     def dragEnterEvent(self, event) -> None:  # noqa: N802 - Qt override.
-        if event.mimeData().hasFormat(STYLE_MIME_TYPE):
-            event.acceptProposedAction()
+        if self._accept_style_drag(event, event.position().toPoint()):
             return
         super().dragEnterEvent(event)
 
     def dragMoveEvent(self, event) -> None:  # noqa: N802 - Qt override.
-        if event.mimeData().hasFormat(STYLE_MIME_TYPE):
-            self._set_drop_indicator(self._drop_index_at(event.position().toPoint()))
-            event.acceptProposedAction()
+        if self._accept_style_drag(event, event.position().toPoint()):
             return
         super().dragMoveEvent(event)
 
     def dropEvent(self, event) -> None:  # noqa: N802 - Qt override.
-        if event.mimeData().hasFormat(STYLE_MIME_TYPE):
-            payload = bytes(event.mimeData().data(STYLE_MIME_TYPE)).decode("utf-8")
-            layer_id, style_id = payload.split(":", 1)
-            self.style_reorder_requested.emit(layer_id, style_id, self._drop_index_at(event.position().toPoint()))
-            self._clear_drop_indicator()
-            event.acceptProposedAction()
+        if self._drop_style_drag(event, event.position().toPoint()):
             return
         super().dropEvent(event)
 
@@ -171,6 +163,23 @@ class StyleTabsBody(QWidget):
             return
         self._drop_index = None
         self.update()
+
+    def _accept_style_drag(self, event, position: QPoint) -> bool:
+        if not event.mimeData().hasFormat(STYLE_MIME_TYPE):
+            return False
+        self._set_drop_indicator(self._drop_index_at(position))
+        event.acceptProposedAction()
+        return True
+
+    def _drop_style_drag(self, event, position: QPoint) -> bool:
+        if not event.mimeData().hasFormat(STYLE_MIME_TYPE):
+            return False
+        payload = bytes(event.mimeData().data(STYLE_MIME_TYPE)).decode("utf-8")
+        layer_id, style_id = payload.split(":", 1)
+        self.style_reorder_requested.emit(layer_id, style_id, self._drop_index_at(position))
+        self._clear_drop_indicator()
+        event.acceptProposedAction()
+        return True
 
 
 class LayerPropertiesDialog(QDialog):
@@ -511,6 +520,7 @@ class StyleTabRow(QFrame):
     def __init__(self, layer_id: str, style: LayerStyle, index: int, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("LayerStyleTabRow")
+        self.setAcceptDrops(True)
         self._layer_id = layer_id
         self._style = style
         self._press_pos: QPoint | None = None
@@ -587,6 +597,28 @@ class StyleTabRow(QFrame):
         drag.exec(Qt.DropAction.MoveAction)
         self._press_pos = None
 
+    def dragEnterEvent(self, event) -> None:  # noqa: N802 - Qt override.
+        body = self._tabs_body()
+        if body is not None and body._accept_style_drag(event, self.mapTo(body, event.position().toPoint())):
+            return
+        super().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event) -> None:  # noqa: N802 - Qt override.
+        body = self._tabs_body()
+        if body is not None and body._accept_style_drag(event, self.mapTo(body, event.position().toPoint())):
+            return
+        super().dragMoveEvent(event)
+
+    def dropEvent(self, event) -> None:  # noqa: N802 - Qt override.
+        body = self._tabs_body()
+        if body is not None and body._drop_style_drag(event, self.mapTo(body, event.position().toPoint())):
+            return
+        super().dropEvent(event)
+
+    def _tabs_body(self) -> StyleTabsBody | None:
+        parent = self.parentWidget()
+        return parent if isinstance(parent, StyleTabsBody) else None
+
 
 class StyleTrashButton(QToolButton):
     style_dropped = Signal(str, str)
@@ -632,6 +664,8 @@ class StrokeStylePage(QFrame):
         self._settings = self._normalized_settings(style)
         self._gradient = gradient_from_settings(self._settings)
         self._gradient_dialog: GradientPickerDialog | None = None
+        self._color_dialog: GradientColorPickerDialog | None = None
+        self._color_before_dialog = QColor(str(self._settings["color"]))
         self._dragging_slider = False
         self._emit_timer = QTimer(self)
         self._emit_timer.setSingleShot(True)
@@ -727,11 +761,22 @@ class StrokeStylePage(QFrame):
         return container, slider
 
     def _pick_color(self) -> None:
-        color = QColorDialog.getColor(QColor(str(self._settings["color"])), self, "Колір обведення")
-        if not color.isValid():
+        if self._color_dialog is not None and self._color_dialog.isVisible():
+            self._color_dialog.raise_()
+            self._color_dialog.activateWindow()
             return
-        self._settings["color"] = color.name()
-        self._emit_settings(immediate=True)
+
+        self._color_before_dialog = QColor(str(self._settings["color"]))
+        dialog = GradientColorPickerDialog(self._color_before_dialog, self.window())
+        dialog.preview_changed.connect(lambda color: self._set_solid_color(color, immediate=True))
+        dialog.saved.connect(lambda color: self._set_solid_color(color, immediate=True))
+        dialog.canceled.connect(lambda color: self._set_solid_color(color, immediate=True))
+        dialog.finished.connect(lambda _result: self._clear_color_dialog())
+        self._color_dialog = dialog
+        self._place_color_dialog(dialog)
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
 
     def _on_controls_changed(self) -> None:
         if self._updating:
@@ -840,8 +885,22 @@ class StrokeStylePage(QFrame):
         self._preview.set_settings(self._settings)
         self._emit_settings(immediate=immediate)
 
+    def _set_solid_color(self, color: QColor, immediate: bool) -> None:
+        if not color.isValid():
+            return
+        self._settings["fill_type"] = "solid"
+        self._settings["color"] = color.name()
+        self._sync_ui_labels()
+        self._preview.set_settings(self._settings)
+        self._emit_settings(immediate=immediate)
+
     def sync_style(self, style: LayerStyle) -> None:
-        if self._gradient_dialog is not None and self._gradient_dialog.isVisible():
+        if (
+            self._gradient_dialog is not None
+            and self._gradient_dialog.isVisible()
+            or self._color_dialog is not None
+            and self._color_dialog.isVisible()
+        ):
             return
 
         next_settings = self._normalized_settings(style)
@@ -861,6 +920,20 @@ class StrokeStylePage(QFrame):
 
     def _clear_gradient_dialog(self) -> None:
         self._gradient_dialog = None
+
+    def _clear_color_dialog(self) -> None:
+        self._color_dialog = None
+
+    def _place_color_dialog(self, dialog: GradientColorPickerDialog) -> None:
+        parent_window = self.window()
+        if parent_window is None:
+            return
+        parent_geometry = parent_window.geometry()
+        dialog.resize(
+            min(max(460, int(parent_geometry.width() * 0.34)), int(parent_geometry.width() * 0.7)),
+            min(max(360, int(parent_geometry.height() * 0.5)), int(parent_geometry.height() * 0.75)),
+        )
+        dialog.move(parent_geometry.topLeft() + QPoint(28, 28))
 
     def _size_to_slider(self, size: int) -> int:
         size = max(0, min(MAX_STROKE_SIZE, size))
@@ -923,6 +996,7 @@ class ColorOverlayStylePage(QFrame):
         self.setObjectName("LayerPropertiesPage")
         self._updating = True
         self._settings = self._normalized_settings(style)
+        self._color_dialog: GradientColorPickerDialog | None = None
         self._dragging_slider = False
         self._emit_timer = QTimer(self)
         self._emit_timer.setSingleShot(True)
@@ -941,7 +1015,7 @@ class ColorOverlayStylePage(QFrame):
 
         self._opacity_value = QLabel("", self)
         self._opacity_value.setObjectName("LayerPropertiesValue")
-        opacity_row, self._opacity_slider = self._slider_with_value("РќРµРїСЂРѕР·РѕСЂС–СЃС‚СЊ", 0, 100, self)
+        opacity_row, self._opacity_slider = self._slider_with_value("Непрозорість", 0, 100, self)
         self._opacity_slider.setValue(int(self._settings["opacity"]))
 
         self._color_button = QPushButton(self)
@@ -976,11 +1050,21 @@ class ColorOverlayStylePage(QFrame):
         return container, slider
 
     def _pick_color(self) -> None:
-        color = QColorDialog.getColor(QColor(str(self._settings["color"])), self, "РљРѕР»С–СЂ РїРµСЂРµРєСЂРёС‚С‚СЏ")
-        if not color.isValid():
+        if self._color_dialog is not None and self._color_dialog.isVisible():
+            self._color_dialog.raise_()
+            self._color_dialog.activateWindow()
             return
-        self._settings["color"] = color.name()
-        self._emit_settings(immediate=True)
+
+        dialog = GradientColorPickerDialog(QColor(str(self._settings["color"])), self.window())
+        dialog.preview_changed.connect(lambda color: self._set_color(color, immediate=True))
+        dialog.saved.connect(lambda color: self._set_color(color, immediate=True))
+        dialog.canceled.connect(lambda color: self._set_color(color, immediate=True))
+        dialog.finished.connect(lambda _result: self._clear_color_dialog())
+        self._color_dialog = dialog
+        self._place_color_dialog(dialog)
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
 
     def _on_controls_changed(self) -> None:
         if self._updating:
@@ -1015,6 +1099,14 @@ class ColorOverlayStylePage(QFrame):
         self._dragging_slider = False
         self._emit_settings(immediate=True)
 
+    def _set_color(self, color: QColor, immediate: bool) -> None:
+        if not color.isValid():
+            return
+        self._settings["color"] = color.name()
+        self._sync_ui_labels()
+        self._preview.set_settings(self._settings)
+        self._emit_settings(immediate=immediate)
+
     def _sync_ui_labels(self) -> None:
         self._opacity_value.setText(f"{int(self._settings['opacity'])}%")
         color = QColor(str(self._settings["color"]))
@@ -1027,6 +1119,8 @@ class ColorOverlayStylePage(QFrame):
         )
 
     def sync_style(self, style: LayerStyle) -> None:
+        if self._color_dialog is not None and self._color_dialog.isVisible():
+            return
         next_settings = self._normalized_settings(style)
         if next_settings == self._settings:
             return
@@ -1042,6 +1136,20 @@ class ColorOverlayStylePage(QFrame):
             "opacity": int(style.settings.get("opacity", 100)),
             "color": str(style.settings.get("color", "#36c28f")),
         }
+
+    def _clear_color_dialog(self) -> None:
+        self._color_dialog = None
+
+    def _place_color_dialog(self, dialog: GradientColorPickerDialog) -> None:
+        parent_window = self.window()
+        if parent_window is None:
+            return
+        parent_geometry = parent_window.geometry()
+        dialog.resize(
+            min(max(460, int(parent_geometry.width() * 0.34)), int(parent_geometry.width() * 0.7)),
+            min(max(360, int(parent_geometry.height() * 0.5)), int(parent_geometry.height() * 0.75)),
+        )
+        dialog.move(parent_geometry.topLeft() + QPoint(28, 28))
 
 
 class ColorOverlayPreview(QWidget):

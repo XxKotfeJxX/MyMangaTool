@@ -234,7 +234,10 @@ class LayerStyleEffectsItem(QGraphicsItem):
         self._render = self._renderer.layer_style_effects_render(layer)
         self._visual_bounds_cache = self._renderer.layer_visual_bounds(layer, self._render)
         self.setPos(self._visual_bounds_cache.topLeft())
-        self.setVisible(layer.visible and self._render.padding > 0)
+        has_visible_styles = layer.styles.visible and any(
+            style.enabled and style.visible for style in layer.styles.styles
+        )
+        self.setVisible(layer.visible and has_visible_styles and not self._render.image.isNull())
         self.update()
 
     def set_canvas_rect(self, canvas_rect: QRectF) -> None:
