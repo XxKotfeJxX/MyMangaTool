@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
 from ..models.document import DocumentModel
 from ..models.brush import BrushPreset, BrushSettings
 from ..models.layer import LayerTransform
+from ..models.layer_style import LayerStyleKind
 from ..models.selection import SelectionModel
 from ..models.text import (
     TextAlignment,
@@ -468,6 +469,7 @@ class CanvasView(QGraphicsView):
         ):
             item.setVisible(False)
             self._sync_text_style_effects(layer)
+            self._sync_text_editor_style()
         self._sync_layer_stack()
         self._update_scene_rect()
 
@@ -1330,7 +1332,7 @@ class CanvasView(QGraphicsView):
         font.setItalic(self._text_style.italic)
         font.setUnderline(self._text_style.underline)
         self._text_editor_item.setFont(font)
-        self._text_editor_item.setDefaultTextColor(QColor(self._text_style.color))
+        self._text_editor_item.setDefaultTextColor(self._effective_text_editor_color())
 
         option = self._text_editor_item.document().defaultTextOption()
         option.setAlignment(self._qt_text_alignment(self._text_alignment))
@@ -1350,6 +1352,36 @@ class CanvasView(QGraphicsView):
             ),
             overflow,
         )
+
+    def _effective_text_editor_color(self) -> QColor:
+        color = QColor(self._text_style.color)
+        if self._document is None or self._text_edit_session is None:
+            return color
+        layer_id = self._text_edit_session.layer_id
+        if layer_id is None:
+            return color
+        layer = self._document.layer_by_id(layer_id)
+        if layer is None or not layer.styles.visible:
+            return color
+
+        for style in reversed(layer.styles.styles):
+            if (
+                style.kind != LayerStyleKind.COLOR_OVERLAY
+                or not style.enabled
+                or not style.visible
+            ):
+                continue
+            overlay = QColor(str(style.settings.get("color", "#36c28f")))
+            if not overlay.isValid():
+                continue
+            opacity = max(0.0, min(1.0, float(style.settings.get("opacity", 100)) / 100.0))
+            color = QColor(
+                round(color.red() * (1.0 - opacity) + overlay.red() * opacity),
+                round(color.green() * (1.0 - opacity) + overlay.green() * opacity),
+                round(color.blue() * (1.0 - opacity) + overlay.blue() * opacity),
+                color.alpha(),
+            )
+        return color
 
     def _finish_text_editor(self, remove_only: bool) -> None:
         del remove_only

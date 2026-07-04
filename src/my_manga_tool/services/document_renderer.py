@@ -385,7 +385,7 @@ class DocumentRenderer:
             stroke_mask = self._dilated_alpha_image(source_region, size)
             painter = QPainter(stroke_mask)
             painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationOut)
-            painter.drawImage(0, 0, self._source_footprint_image(source_region))
+            painter.drawImage(0, 0, source_region)
         elif position == "center":
             outside_size, inside_size = self._center_stroke_sizes(size)
             stroke_mask = self._dilated_alpha_image(source_region, outside_size)
@@ -403,7 +403,7 @@ class DocumentRenderer:
             stroke_mask = self._dilated_alpha_image(source_region, size)
             painter = QPainter(stroke_mask)
             painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationOut)
-            painter.drawImage(0, 0, self._source_footprint_image(source_region))
+            painter.drawImage(0, 0, source_region)
         painter.end()
 
         style_bounds = self._stroke_style_bounds(content_bounds, size, position, operation_bounds)
@@ -433,15 +433,6 @@ class DocumentRenderer:
         painter.drawImage(0, 0, image)
         painter.end()
         return mask
-
-    def _source_footprint_image(self, source_mask: QImage) -> QImage:
-        footprint = QImage(source_mask.size(), QImage.Format.Format_ARGB32_Premultiplied)
-        footprint.fill(Qt.GlobalColor.transparent)
-        painter = QPainter(footprint)
-        painter.setClipRegion(QRegion(QBitmap.fromImage(source_mask.createAlphaMask())))
-        painter.fillRect(footprint.rect(), QColor("#ffffff"))
-        painter.end()
-        return footprint
 
     def _dilated_alpha_image(self, source_mask: QImage, size: int) -> QImage:
         if size > EXACT_STROKE_RADIUS:
