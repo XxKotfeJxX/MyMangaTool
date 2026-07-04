@@ -472,6 +472,7 @@ class DocumentRenderer:
         painter.fillPath(stroke_path, QColor("#ffffff"))
         if position == "outside":
             painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationOut)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
             painter.fillPath(text_path, QColor("#ffffff"))
         elif position == "inside":
             painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)

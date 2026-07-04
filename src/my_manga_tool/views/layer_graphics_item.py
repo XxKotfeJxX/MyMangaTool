@@ -79,7 +79,7 @@ class LayerGraphicsItem(QGraphicsItem):
 
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, self.layer.kind != "text")
         painter.setClipRect(self._canvas_rect.translated(-bounds.left(), -bounds.top()))
         painter.setOpacity(max(0.0, min(1.0, self.layer.opacity)))
         painter.translate(local_center)
@@ -266,7 +266,7 @@ class LayerStyleEffectsItem(QGraphicsItem):
 
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, self.layer.kind != "text")
         painter.setClipRect(self._canvas_rect.translated(-bounds.left(), -bounds.top()))
         painter.setOpacity(max(0.0, min(1.0, self.layer.opacity)))
         painter.translate(local_center)
