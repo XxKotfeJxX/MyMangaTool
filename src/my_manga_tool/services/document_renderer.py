@@ -1,0 +1,500 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from functools import lru_cache
+from math import ceil, cos, radians, sin
+
+from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, Qt
+from PySide6.QtGui import QColor, QImage, QPainter
+
+from ..models.document import DocumentModel
+from ..models.gradient import gradient_from_settings
+from ..models.layer import LayerModel
+from ..models.layer_style import LayerStyle, LayerStyleKind
+from .gradient_renderer import GradientRenderer
+from .text_engine import TextEngine
+
+
+EXACT_STROKE_RADIUS = 16
+
+
+@dataclass(frozen=True)
+class LayerRender:
+    image: QImage
+    padding: int
+    source_width: int
+    source_height: int
+
+
+class DocumentRenderer:
+    def __init__(self) -> None:
+        self._text_engine = TextEngine()
+        self._gradient_renderer = GradientRenderer()
+
+    def render_composite(self, document: DocumentModel) -> QImage:
+        image = QImage(
+            document.canvas_width,
+            document.canvas_height,
+            QImage.Format.Format_ARGB32_Premultiplied,
+        )
+        image.fill(QColor("#ffffff"))
+
+        painter = QPainter(image)
+        self._configure_painter(painter)
+        for layer in reversed(document.layers):
+            if layer.visible:
+                self.paint_layer(painter, layer)
+        painter.end()
+        return image
+
+    def render_layer_canvas(self, document: DocumentModel, layer: LayerModel) -> QImage:
+        image = QImage(
+            document.canvas_width,
+            document.canvas_height,
+            QImage.Format.Format_ARGB32_Premultiplied,
+        )
+        image.fill(Qt.GlobalColor.transparent)
+
+        painter = QPainter(image)
+        self._configure_painter(painter)
+        self.paint_layer(painter, layer, include_styles=False)
+        painter.end()
+        return image
+
+    def layer_render(self, layer: LayerModel, include_styles: bool = True) -> LayerRender:
+        image = self._clipped_layer_image(layer, self._layer_image(layer))
+        if image.isNull():
+            return LayerRender(image, 0, 0, 0)
+
+        if not include_styles:
+            return LayerRender(image, 0, image.width(), image.height())
+
+        padding = self._style_padding(layer)
+        return LayerRender(
+            self._styled_layer_image(layer, image, padding),
+            padding,
+            image.width(),
+            image.height(),
+        )
+
+    def layer_display_image(self, layer: LayerModel) -> QImage:
+        return self.layer_render(layer).image
+
+    def layer_style_effects_render(self, layer: LayerModel) -> LayerRender:
+        image = self._clipped_layer_image(layer, self._layer_image(layer))
+        if image.isNull():
+            return LayerRender(image, 0, 0, 0)
+
+        padding = self._style_padding(layer)
+        if padding <= 0:
+            empty = QImage(image.size(), QImage.Format.Format_ARGB32_Premultiplied)
+            empty.fill(Qt.GlobalColor.transparent)
+            return LayerRender(empty, 0, image.width(), image.height())
+
+        base = self._expanded_image(image, padding)
+        effects = self._styled_layer_image(layer, image, padding)
+        painter = QPainter(effects)
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationOut)
+        painter.drawImage(0, 0, base)
+        painter.end()
+        return LayerRender(effects, padding, image.width(), image.height())
+
+    def layer_draw_rect(self, layer: LayerModel, render: LayerRender | None = None) -> QRectF:
+        render = render or self.layer_render(layer)
+        transform = layer.transform
+        width = max(0.01, abs(transform.width))
+        height = max(0.01, abs(transform.height))
+        source_width = max(1, render.source_width)
+        source_height = max(1, render.source_height)
+        pad_x = render.padding * width / source_width
+        pad_y = render.padding * height / source_height
+        return QRectF(
+            -width / 2 - pad_x,
+            -height / 2 - pad_y,
+            width + pad_x * 2,
+            height + pad_y * 2,
+        )
+
+    def layer_content_draw_rect(self, layer: LayerModel, render: LayerRender | None = None) -> QRectF:
+        render = render or self.layer_render(layer)
+        focus = self._source_focus_rect(layer, render)
+        if focus is None:
+            return self.layer_draw_rect(layer, LayerRender(render.image, 0, render.source_width, render.source_height))
+        return self._source_rect_to_local_rect(layer, render, focus)
+
+    def layer_content_bounds(self, layer: LayerModel, render: LayerRender | None = None) -> QRectF:
+        render = render or self.layer_render(layer)
+        local_rect = self.layer_content_draw_rect(layer, render)
+        return self._transformed_local_rect_bounds(layer, local_rect)
+
+    def layer_visual_bounds(self, layer: LayerModel, render: LayerRender | None = None) -> QRectF:
+        if render is None:
+            image = self._layer_image(layer)
+            if image.isNull():
+                return layer.bounds
+            render = LayerRender(
+                image,
+                self._style_padding(layer),
+                image.width(),
+                image.height(),
+            )
+
+        if render.source_width <= 0 or render.source_height <= 0:
+            return layer.bounds
+        focus = self._source_focus_rect(layer, render)
+        if focus is not None:
+            width = max(0.01, abs(layer.transform.width))
+            height = max(0.01, abs(layer.transform.height))
+            pad_x = render.padding * width / max(1, render.source_width)
+            pad_y = render.padding * height / max(1, render.source_height)
+            local_rect = self._source_rect_to_local_rect(layer, render, focus).adjusted(
+                -pad_x,
+                -pad_y,
+                pad_x,
+                pad_y,
+            )
+        else:
+            local_rect = self.layer_draw_rect(layer, render)
+        return self._transformed_local_rect_bounds(layer, local_rect)
+
+    def paint_layer(self, painter: QPainter, layer: LayerModel, include_styles: bool = True) -> None:
+        render = self.layer_render(layer, include_styles)
+        if render.image.isNull():
+            return
+
+        transform = layer.transform
+        x_sign = -1 if transform.width < 0 else 1
+        y_sign = -1 if transform.height < 0 else 1
+
+        painter.save()
+        painter.setOpacity(max(0.0, min(1.0, layer.opacity)))
+        painter.translate(transform.center_x, transform.center_y)
+        painter.rotate(transform.rotation_degrees)
+        painter.scale(x_sign, y_sign)
+        painter.drawImage(self.layer_draw_rect(layer, render), render.image)
+        painter.restore()
+
+    def _configure_painter(self, painter: QPainter) -> None:
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+
+    def _layer_image(self, layer: LayerModel) -> QImage:
+        if layer.kind == "text" and layer.text is not None:
+            return self._text_engine.ensure_layer_cache(layer)
+        return layer.image
+
+    def _clipped_layer_image(self, layer: LayerModel, image: QImage) -> QImage:
+        if image.isNull() or layer.clip_path is None or layer.clip_path.isEmpty():
+            return image
+
+        clipped = image.copy()
+        painter = QPainter(clipped)
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
+        painter.fillPath(layer.clip_path, QColor(0, 0, 0, 255))
+        painter.end()
+        return clipped
+
+    def _source_focus_rect(self, layer: LayerModel, render: LayerRender) -> QRectF | None:
+        if layer.clip_path is None or layer.clip_path.isEmpty():
+            return None
+        source_rect = QRectF(0, 0, max(1, render.source_width), max(1, render.source_height))
+        focus = layer.clip_path.boundingRect().intersected(source_rect)
+        return focus.normalized() if not focus.isEmpty() else None
+
+    def _source_rect_to_local_rect(self, layer: LayerModel, render: LayerRender, source_rect: QRectF) -> QRectF:
+        transform = layer.transform
+        source_width = max(1, render.source_width)
+        source_height = max(1, render.source_height)
+        width = max(0.01, abs(transform.width))
+        height = max(0.01, abs(transform.height))
+        x_scale = width / source_width
+        y_scale = height / source_height
+        return QRectF(
+            -width / 2 + source_rect.left() * x_scale,
+            -height / 2 + source_rect.top() * y_scale,
+            source_rect.width() * x_scale,
+            source_rect.height() * y_scale,
+        )
+
+    def _styled_layer_image(self, layer: LayerModel, image: QImage, padding: int) -> QImage:
+        if not layer.styles.visible or not layer.styles.has_styles:
+            return image
+
+        result = self._expanded_image(image, padding)
+        for style in layer.styles.styles:
+            if style.kind == LayerStyleKind.STROKE and style.enabled and style.visible:
+                result = self._apply_stroke_style(result, style)
+        return result
+
+    def _expanded_image(self, image: QImage, padding: int) -> QImage:
+        if padding <= 0:
+            return image.copy()
+
+        expanded = QImage(
+            image.width() + padding * 2,
+            image.height() + padding * 2,
+            QImage.Format.Format_ARGB32_Premultiplied,
+        )
+        expanded.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(expanded)
+        painter.drawImage(padding, padding, image)
+        painter.end()
+        return expanded
+
+    def _style_padding(self, layer: LayerModel) -> int:
+        if not layer.styles.visible or not layer.styles.has_styles:
+            return 0
+
+        padding = 0
+        for style in layer.styles.styles:
+            if style.kind != LayerStyleKind.STROKE or not style.enabled or not style.visible:
+                continue
+            size = max(0, min(500, int(style.settings.get("size", 3))))
+            opacity = max(0.0, min(1.0, float(style.settings.get("opacity", 100)) / 100.0))
+            if size <= 0 or opacity <= 0:
+                continue
+            position = str(style.settings.get("position", "outside"))
+            if position == "outside":
+                padding += size
+            elif position == "center":
+                padding += ceil(size / 2)
+        return padding
+
+    def _transformed_local_rect_bounds(self, layer: LayerModel, local_rect: QRectF) -> QRectF:
+        transform = layer.transform
+        angle = radians(transform.rotation_degrees)
+        angle_cos = cos(angle)
+        angle_sin = sin(angle)
+        corners = (
+            local_rect.topLeft(),
+            local_rect.topRight(),
+            local_rect.bottomRight(),
+            local_rect.bottomLeft(),
+        )
+        points = [
+            QPointF(
+                transform.center_x + point.x() * angle_cos - point.y() * angle_sin,
+                transform.center_y + point.x() * angle_sin + point.y() * angle_cos,
+            )
+            for point in corners
+        ]
+        min_x = min(point.x() for point in points)
+        max_x = max(point.x() for point in points)
+        min_y = min(point.y() for point in points)
+        max_y = max(point.y() for point in points)
+        return QRectF(QPointF(min_x, min_y), QPointF(max_x, max_y)).normalized()
+
+    def _apply_stroke_style(self, image: QImage, style: LayerStyle) -> QImage:
+        size = max(0, min(500, int(style.settings.get("size", 3))))
+        opacity = max(0.0, min(1.0, float(style.settings.get("opacity", 100)) / 100.0))
+        if size <= 0 or opacity <= 0:
+            return image
+
+        position = str(style.settings.get("position", "outside"))
+        source_mask = self._alpha_mask_image(image)
+        content_bounds = self._alpha_bounds(source_mask)
+        if content_bounds is None:
+            return image
+
+        operation_bounds = self._stroke_operation_bounds(content_bounds, size, position, source_mask.rect())
+        source_region = source_mask.copy(operation_bounds)
+        if source_region.isNull():
+            return image
+
+        if position == "outside":
+            stroke_mask = self._dilated_alpha_image(source_region, size)
+            painter = QPainter(stroke_mask)
+            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationOut)
+            painter.drawImage(0, 0, source_region)
+        elif position == "center":
+            outside_size, inside_size = self._center_stroke_sizes(size)
+            stroke_mask = self._dilated_alpha_image(source_region, outside_size)
+            eroded = self._eroded_alpha_image(source_region, inside_size)
+            painter = QPainter(stroke_mask)
+            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationOut)
+            painter.drawImage(0, 0, eroded)
+        elif position == "inside":
+            stroke_mask = source_region.copy()
+            eroded = self._eroded_alpha_image(source_region, size)
+            painter = QPainter(stroke_mask)
+            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationOut)
+            painter.drawImage(0, 0, eroded)
+        else:
+            stroke_mask = self._dilated_alpha_image(source_region, size)
+            painter = QPainter(stroke_mask)
+            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationOut)
+            painter.drawImage(0, 0, source_region)
+        painter.end()
+
+        style_bounds = self._stroke_style_bounds(content_bounds, size, position, operation_bounds)
+        local_style_bounds = style_bounds.translated(-operation_bounds.left(), -operation_bounds.top())
+        stroke_region = self._filled_alpha_mask(stroke_mask, style, local_style_bounds)
+        stroke = QImage(image.size(), QImage.Format.Format_ARGB32_Premultiplied)
+        stroke.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(stroke)
+        painter.drawImage(operation_bounds.topLeft(), stroke_region)
+        painter.end()
+
+        result = QImage(image.size(), QImage.Format.Format_ARGB32_Premultiplied)
+        result.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(result)
+        self._configure_painter(painter)
+        if position == "outside":
+            painter.setOpacity(opacity)
+            painter.drawImage(0, 0, stroke)
+            painter.setOpacity(1.0)
+            painter.drawImage(0, 0, image)
+        else:
+            painter.drawImage(0, 0, image)
+            painter.setOpacity(opacity)
+            painter.drawImage(0, 0, stroke)
+        painter.end()
+        return result
+
+    def _alpha_mask_image(self, image: QImage) -> QImage:
+        mask = QImage(image.size(), QImage.Format.Format_ARGB32_Premultiplied)
+        mask.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(mask)
+        painter.fillRect(mask.rect(), QColor("#ffffff"))
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
+        painter.drawImage(0, 0, image)
+        painter.end()
+        return mask
+
+    def _dilated_alpha_image(self, source_mask: QImage, size: int) -> QImage:
+        if size > EXACT_STROKE_RADIUS:
+            return self._scaled_stroke_operation(source_mask, size, self._dilated_alpha_image)
+
+        stroke = QImage(source_mask.size(), QImage.Format.Format_ARGB32_Premultiplied)
+        stroke.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(stroke)
+        self._configure_painter(painter)
+        for dx, dy in self._stroke_offsets(size):
+            painter.drawImage(dx, dy, source_mask)
+        painter.end()
+        return stroke
+
+    def _eroded_alpha_image(self, source_mask: QImage, size: int) -> QImage:
+        if size > EXACT_STROKE_RADIUS:
+            return self._scaled_stroke_operation(source_mask, size, self._eroded_alpha_image)
+
+        eroded = source_mask.copy()
+        painter = QPainter(eroded)
+        self._configure_painter(painter)
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
+        for dx, dy in self._stroke_offsets(size):
+            painter.drawImage(dx, dy, source_mask)
+        painter.end()
+        return eroded
+
+    def _scaled_stroke_operation(self, source_mask: QImage, size: int, operation) -> QImage:
+        scale = max(2, ceil(size / EXACT_STROKE_RADIUS))
+        small_width = max(1, ceil(source_mask.width() / scale))
+        small_height = max(1, ceil(source_mask.height() / scale))
+        small_radius = max(1, ceil(size / scale))
+        small = source_mask.scaled(
+            small_width,
+            small_height,
+            Qt.AspectRatioMode.IgnoreAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        processed = operation(small, small_radius)
+        return processed.scaled(
+            source_mask.width(),
+            source_mask.height(),
+            Qt.AspectRatioMode.IgnoreAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+
+    @staticmethod
+    @lru_cache(maxsize=64)
+    def _stroke_offsets(size: int) -> tuple[tuple[int, int], ...]:
+        return tuple(
+            (dx, dy)
+            for dx in range(-size, size + 1)
+            for dy in range(-size, size + 1)
+            if dx * dx + dy * dy <= size * size
+        )
+
+    def _filled_alpha_mask(self, mask: QImage, style: LayerStyle, gradient_rect: QRectF) -> QImage:
+        filled = QImage(mask.size(), QImage.Format.Format_ARGB32_Premultiplied)
+        filled.fill(Qt.GlobalColor.transparent)
+
+        painter = QPainter(filled)
+        fill_type = str(style.settings.get("fill_type", "solid"))
+        if fill_type == "gradient":
+            painter.fillRect(
+                filled.rect(),
+                self._gradient_renderer.brush_for_rect(
+                    gradient_from_settings(style.settings),
+                    gradient_rect,
+                ),
+            )
+        else:
+            painter.fillRect(filled.rect(), QColor(str(style.settings.get("color", "#36c28f"))))
+
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
+        painter.drawImage(0, 0, mask)
+        painter.end()
+        return filled
+
+    def _stroke_style_bounds(self, content_bounds: QRect, size: int, position: str, limit: QRect) -> QRectF:
+        if position == "inside":
+            bounds = QRect(content_bounds)
+        elif position == "center":
+            outside_size, _inside_size = self._center_stroke_sizes(size)
+            bounds = content_bounds.adjusted(-outside_size, -outside_size, outside_size, outside_size)
+        else:
+            bounds = content_bounds.adjusted(-size, -size, size, size)
+        return QRectF(bounds.intersected(limit)).adjusted(-0.5, -0.5, 0.5, 0.5)
+
+    def _stroke_operation_bounds(self, content_bounds: QRect, size: int, position: str, limit: QRect) -> QRect:
+        if position == "inside":
+            bounds = QRect(content_bounds)
+        elif position == "center":
+            outside_size, _inside_size = self._center_stroke_sizes(size)
+            bounds = content_bounds.adjusted(-outside_size, -outside_size, outside_size, outside_size)
+        else:
+            bounds = content_bounds.adjusted(-size, -size, size, size)
+        return bounds.intersected(limit)
+
+    def _center_stroke_sizes(self, size: int) -> tuple[int, int]:
+        outside_size = ceil(size / 2)
+        inside_size = max(0, size - outside_size)
+        return outside_size, inside_size
+
+    def _alpha_bounds(self, image: QImage) -> QRect | None:
+        if image.isNull():
+            return None
+
+        source = image
+        if source.format() != QImage.Format.Format_ARGB32_Premultiplied:
+            source = image.convertToFormat(QImage.Format.Format_ARGB32_Premultiplied)
+
+        width = source.width()
+        height = source.height()
+        bytes_per_line = source.bytesPerLine()
+        bits = source.constBits()
+
+        min_x = width
+        min_y = height
+        max_x = -1
+        max_y = -1
+
+        for y in range(height):
+            row_offset = y * bytes_per_line
+            alpha = bytes(bits[row_offset + 3 : row_offset + width * 4 : 4])
+            trimmed_left = alpha.lstrip(b"\x00")
+            if not trimmed_left:
+                continue
+            first_x = width - len(trimmed_left)
+            last_x = len(alpha.rstrip(b"\x00")) - 1
+            if first_x >= 0 and last_x >= first_x:
+                min_x = min(min_x, first_x)
+                max_x = max(max_x, last_x)
+                min_y = min(min_y, y)
+                max_y = y
+
+        if max_x < 0 or max_y < 0:
+            return None
+        return QRect(QPoint(min_x, min_y), QPoint(max_x, max_y)).normalized()

@@ -1,0 +1,17 @@
+[project]
+name = "my-manga-tool"
+version = "0.1.0"
+description = "Легкий редактор зображень для манги на PySide6."
+requires-python = ">=3.13"
+dependencies = [
+    "PySide6==6.11.1",
+    "psd-tools==1.17.4",
+    "Pillow==12.3.0",
+]
+
+[project.scripts]
+my-manga-tool = "my_manga_tool.app:main"
+
+[tool.pyright]
+include = ["src"]
+pythonVersion = "3.13"

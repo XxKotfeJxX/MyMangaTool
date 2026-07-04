@@ -1,0 +1,79 @@
+# Python bytecode/cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Test, lint, and type-check caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.pyright/
+.coverage
+coverage.xml
+htmlcov/
+
+# Virtual environments and local env files
+.venv/
+venv/
+env/
+ENV/
+.env
+.env.*
+!.env.example
+
+# Build/package output
+build/
+dist/
+*.egg-info/
+.eggs/
+pip-wheel-metadata/
+
+# PyInstaller local output
+*.manifest
+*.pyz
+
+# Qt / IDE local files
+.qtcreator/
+*.pro.user
+*.qbs.user
+CMakeLists.txt.user
+
+# Editor/project-local metadata
+.vscode/
+.idea/
+.agents/
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Logs, temp files, and crash dumps
+*.log
+*.tmp
+*.temp
+*.bak
+*.swp
+*.swo
+*.pid
+*.dmp
+*.dump
+
+# Local app output and working media
+MyMangaSaves/
+exports/
+scratch/
+tmp/
+temp/
+
+# Heavy source documents usually used as local editing inputs
+*.psd
+*.psb
+*.psdc
+*.tif
+*.tiff
+*.kra
+*.clip
+
+# Keep future small app fixtures/resources explicit if needed:
+# !tests/fixtures/sample.psd
