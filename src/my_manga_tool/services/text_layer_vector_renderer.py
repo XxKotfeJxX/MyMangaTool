@@ -89,8 +89,8 @@ class TextLayerVectorRenderer:
         source_rect: QRectF,
         color: QColor,
     ) -> None:
+        del source_rect
         painter.save()
-        painter.setClipRect(source_rect)
         painter.fillPath(text_path, QColor(color))
         painter.restore()
 
@@ -128,12 +128,12 @@ class TextLayerVectorRenderer:
         if opacity <= 0:
             return
 
-        fill_rect = text_path.boundingRect().intersected(source_rect)
+        del source_rect
+        fill_rect = text_path.boundingRect()
         if fill_rect.isEmpty():
             return
 
         painter.save()
-        painter.setClipRect(source_rect)
         painter.setClipPath(text_path, Qt.ClipOperation.IntersectClip)
         painter.setOpacity(opacity)
         painter.fillRect(fill_rect, self._style_fill(style, fill_rect))
