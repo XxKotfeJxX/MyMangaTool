@@ -40,28 +40,25 @@ class TextLayerVectorRenderer:
         if effects_only:
             for style in reversed(styles):
                 if style.kind == LayerStyleKind.STROKE:
-                    self._paint_stroke(painter, text_path, style)
+                    self._paint_stroke(
+                        painter,
+                        text_path,
+                        style,
+                        under_text=self._is_outside_stroke(style),
+                    )
             self._paint_text_fill(painter, text_path, source_rect, layer.text.style.color)
+            self._paint_over_text_styles(painter, text_path, source_rect, styles)
             painter.restore()
             return
 
         for style in reversed(styles):
             if self._is_outside_stroke(style):
-                self._paint_stroke(painter, text_path, style)
+                self._paint_stroke(painter, text_path, style, under_text=True)
 
         self._paint_text_fill(painter, text_path, source_rect, layer.text.style.color)
 
         if layer.styles.visible:
-            for style in reversed(styles):
-                if self._is_outside_stroke(style):
-                    continue
-                if style.kind == LayerStyleKind.STROKE:
-                    self._paint_stroke(painter, text_path, style)
-                elif style.kind in (
-                    LayerStyleKind.COLOR_OVERLAY,
-                    LayerStyleKind.GRADIENT_OVERLAY,
-                ):
-                    self._paint_overlay(painter, text_path, source_rect, style)
+            self._paint_over_text_styles(painter, text_path, source_rect, styles)
         painter.restore()
 
     def _paint_text_fill(
@@ -81,6 +78,8 @@ class TextLayerVectorRenderer:
         painter: QPainter,
         text_path: QPainterPath,
         style: LayerStyle,
+        *,
+        under_text: bool = False,
     ) -> None:
         size = max(0, min(500, int(style.settings.get("size", 3))))
         opacity = max(0.0, min(1.0, float(style.settings.get("opacity", 100)) / 100.0))
@@ -88,7 +87,7 @@ class TextLayerVectorRenderer:
             return
 
         position = str(style.settings.get("position", "outside"))
-        stroke_path = self._stroke_outline_path(text_path, float(size), position)
+        stroke_path = self._stroke_outline_path(text_path, float(size), position, under_text=under_text)
         if stroke_path.isEmpty():
             return
 
@@ -96,6 +95,24 @@ class TextLayerVectorRenderer:
         painter.setOpacity(opacity)
         painter.fillPath(stroke_path, self._style_fill(style, stroke_path.boundingRect()))
         painter.restore()
+
+    def _paint_over_text_styles(
+        self,
+        painter: QPainter,
+        text_path: QPainterPath,
+        source_rect: QRectF,
+        styles: list[LayerStyle],
+    ) -> None:
+        for style in reversed(styles):
+            if self._is_outside_stroke(style):
+                continue
+            if style.kind == LayerStyleKind.STROKE:
+                self._paint_stroke(painter, text_path, style)
+            elif style.kind in (
+                LayerStyleKind.COLOR_OVERLAY,
+                LayerStyleKind.GRADIENT_OVERLAY,
+            ):
+                self._paint_overlay(painter, text_path, source_rect, style)
 
     def _paint_overlay(
         self,
@@ -124,6 +141,8 @@ class TextLayerVectorRenderer:
         text_path: QPainterPath,
         size: float,
         position: str,
+        *,
+        under_text: bool = False,
     ) -> QPainterPath:
         stroker = QPainterPathStroker()
         stroker.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
@@ -136,6 +155,8 @@ class TextLayerVectorRenderer:
 
         stroker.setWidth(size * 2.0)
         outline = stroker.createStroke(text_path)
+        if under_text:
+            return outline
         if position == "inside":
             return outline.intersected(text_path)
         return outline.subtracted(text_path)
