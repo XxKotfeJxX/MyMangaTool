@@ -22,6 +22,7 @@ class TextEditorItem(QGraphicsTextItem):
         self._overflow = False
         self._style_effects: list[LayerStyle] = []
         self._anti_alias = TextAntiAliasMode.SMOOTH
+        self._vector_fill_color = QColor("#000000")
         self._vector_renderer = TextLayerVectorRenderer()
         self.setTextInteractionFlags(Qt.TextInteractionFlag.TextEditorInteraction)
         self.setFlag(QGraphicsTextItem.GraphicsItemFlag.ItemIsFocusable, True)
@@ -41,10 +42,12 @@ class TextEditorItem(QGraphicsTextItem):
         self,
         styles: list[LayerStyle],
         anti_alias: TextAntiAliasMode,
+        fill_color: QColor,
     ) -> None:
         self.prepareGeometryChange()
         self._style_effects = list(styles)
         self._anti_alias = anti_alias
+        self._vector_fill_color = QColor(fill_color)
         self.update()
 
     def paint(
@@ -102,10 +105,10 @@ class TextEditorItem(QGraphicsTextItem):
             painter,
             text_path,
             self._frame_rect,
-            self.defaultTextColor(),
+            self._vector_fill_color,
             self._style_effects,
             self._anti_alias,
-            effects_only=True,
+            effects_only=False,
         )
 
     def _text_path(self) -> QPainterPath:

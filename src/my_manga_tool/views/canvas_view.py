@@ -1459,7 +1459,11 @@ class CanvasView(QGraphicsView):
                 for style in layer.styles.styles
                 if style.enabled and style.visible
             ]
-        self._text_editor_item.set_vector_style_effects(styles, self._text_style.anti_alias)
+        self._text_editor_item.set_vector_style_effects(
+            styles,
+            self._text_style.anti_alias,
+            self._text_style.color,
+        )
 
     def _emit_text_content_changed(self) -> None:
         if self._text_editor_item is not None:
