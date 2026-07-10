@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QKeyEvent, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QColor, QKeyEvent, QPainter, QPainterPath, QPen, QPicture
 from PySide6.QtWidgets import QGraphicsTextItem, QStyle, QStyleOptionGraphicsItem, QWidget
 
 from ..models.layer_style import LayerStyle, LayerStyleKind
@@ -24,6 +24,10 @@ class TextEditorItem(QGraphicsTextItem):
         self._anti_alias = TextAntiAliasMode.SMOOTH
         self._vector_fill_color = QColor("#000000")
         self._vector_renderer = TextLayerVectorRenderer()
+        self._path_cache_key: tuple[object, ...] | None = None
+        self._path_cache = QPainterPath()
+        self._preview_cache_key: tuple[object, ...] | None = None
+        self._preview_cache = QPicture()
         self.setTextInteractionFlags(Qt.TextInteractionFlag.TextEditorInteraction)
         self.setFlag(QGraphicsTextItem.GraphicsItemFlag.ItemIsFocusable, True)
         self.setAcceptHoverEvents(True)
@@ -33,6 +37,7 @@ class TextEditorItem(QGraphicsTextItem):
         self.prepareGeometryChange()
         self._frame_rect = QRectF(rect)
         self._overflow = overflow
+        self._invalidate_vector_cache()
         self.update()
 
     def frame_rect(self) -> QRectF:
@@ -48,6 +53,7 @@ class TextEditorItem(QGraphicsTextItem):
         self._style_effects = list(styles)
         self._anti_alias = anti_alias
         self._vector_fill_color = QColor(fill_color)
+        self._preview_cache_key = None
         self.update()
 
     def paint(
@@ -56,8 +62,6 @@ class TextEditorItem(QGraphicsTextItem):
         option: QStyleOptionGraphicsItem,
         widget: QWidget | None = None,
     ) -> None:
-        self._paint_vector_style_effects(painter)
-
         text_option = QStyleOptionGraphicsItem(option)
         text_option.state &= ~QStyle.StateFlag.State_HasFocus
         painter.save()
@@ -65,6 +69,8 @@ class TextEditorItem(QGraphicsTextItem):
             painter.setClipRect(self._frame_rect)
         super().paint(painter, text_option, widget)
         painter.restore()
+
+        self._paint_vector_style_effects(painter)
 
         if self._frame_rect.isNull():
             return
@@ -101,17 +107,13 @@ class TextEditorItem(QGraphicsTextItem):
         if text_path.isEmpty():
             return
 
-        self._vector_renderer.paint_path(
-            painter,
-            text_path,
-            self._frame_rect,
-            self._vector_fill_color,
-            self._style_effects,
-            self._anti_alias,
-            effects_only=False,
-        )
+        painter.drawPicture(QPointF(0, 0), self._vector_preview_picture(text_path))
 
     def _text_path(self) -> QPainterPath:
+        key = self._text_path_key()
+        if self._path_cache_key == key:
+            return QPainterPath(self._path_cache)
+
         path = QPainterPath()
         font = self.font()
         layout = self.document().documentLayout()
@@ -134,7 +136,68 @@ class TextEditorItem(QGraphicsTextItem):
             block = block.next()
 
         path.setFillRule(Qt.FillRule.WindingFill)
-        return path
+        self._path_cache_key = key
+        self._path_cache = QPainterPath(path)
+        self._preview_cache_key = None
+        return QPainterPath(path)
+
+    def _vector_preview_picture(self, text_path: QPainterPath) -> QPicture:
+        key = self._vector_preview_key()
+        if self._preview_cache_key == key:
+            return self._preview_cache
+
+        picture = QPicture()
+        picture_painter = QPainter(picture)
+        self._vector_renderer.paint_path(
+            picture_painter,
+            text_path,
+            self._frame_rect,
+            self._vector_fill_color,
+            self._style_effects,
+            self._anti_alias,
+            effects_only=False,
+        )
+        picture_painter.end()
+
+        self._preview_cache_key = key
+        self._preview_cache = picture
+        return self._preview_cache
+
+    def _text_path_key(self) -> tuple[object, ...]:
+        return (
+            self.document().revision(),
+            self.toPlainText(),
+            self.textWidth(),
+            self.font().toString(),
+            self._frame_rect.x(),
+            self._frame_rect.y(),
+            self._frame_rect.width(),
+            self._frame_rect.height(),
+        )
+
+    def _vector_preview_key(self) -> tuple[object, ...]:
+        return (
+            self._text_path_key(),
+            self._vector_fill_color.name(QColor.NameFormat.HexArgb),
+            self._anti_alias.value,
+            self._style_signature(),
+        )
+
+    def _style_signature(self) -> tuple[object, ...]:
+        return tuple(
+            (
+                style.id,
+                style.kind.value,
+                style.enabled,
+                style.visible,
+                tuple(sorted((str(key), repr(value)) for key, value in style.settings.items())),
+            )
+            for style in self._style_effects
+        )
+
+    def _invalidate_vector_cache(self) -> None:
+        self._path_cache_key = None
+        self._preview_cache_key = None
 
     def boundingRect(self) -> QRectF:  # noqa: N802 - Qt override.
         style_padding = self._style_padding()
