@@ -34,9 +34,29 @@ class TextLayerVectorRenderer:
 
         source_rect = QRectF(0, 0, max(1, source_size.width()), max(1, source_size.height()))
         styles = self._visible_enabled_styles(layer) if include_styles else []
+        self.paint_path(
+            painter,
+            text_path,
+            source_rect,
+            layer.text.style.color,
+            styles,
+            layer.text.style.anti_alias,
+            effects_only=effects_only,
+        )
 
+    def paint_path(
+        self,
+        painter: QPainter,
+        text_path: QPainterPath,
+        source_rect: QRectF,
+        fill_color: QColor,
+        styles: list[LayerStyle],
+        anti_alias: TextAntiAliasMode,
+        *,
+        effects_only: bool = False,
+    ) -> None:
         painter.save()
-        self._configure_painter(painter, layer.text.style.anti_alias)
+        self._configure_painter(painter, anti_alias)
         if effects_only:
             for style in reversed(styles):
                 if style.kind == LayerStyleKind.STROKE:
@@ -48,19 +68,18 @@ class TextLayerVectorRenderer:
             if self._is_outside_stroke(style):
                 self._paint_stroke(painter, text_path, style, under_text=True)
 
-        self._paint_text_fill(painter, text_path, source_rect, layer.text.style.color)
+        self._paint_text_fill(painter, text_path, source_rect, fill_color)
 
-        if layer.styles.visible:
-            for style in reversed(styles):
-                if self._is_outside_stroke(style):
-                    continue
-                if style.kind == LayerStyleKind.STROKE:
-                    self._paint_stroke(painter, text_path, style)
-                elif style.kind in (
-                    LayerStyleKind.COLOR_OVERLAY,
-                    LayerStyleKind.GRADIENT_OVERLAY,
-                ):
-                    self._paint_overlay(painter, text_path, source_rect, style)
+        for style in reversed(styles):
+            if self._is_outside_stroke(style):
+                continue
+            if style.kind == LayerStyleKind.STROKE:
+                self._paint_stroke(painter, text_path, style)
+            elif style.kind in (
+                LayerStyleKind.COLOR_OVERLAY,
+                LayerStyleKind.GRADIENT_OVERLAY,
+            ):
+                self._paint_overlay(painter, text_path, source_rect, style)
         painter.restore()
 
     def _paint_text_fill(

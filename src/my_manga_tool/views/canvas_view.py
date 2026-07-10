@@ -1352,6 +1352,7 @@ class CanvasView(QGraphicsView):
             ),
             overflow,
         )
+        self._sync_text_editor_vector_styles()
 
     def _effective_text_editor_color(self) -> QColor:
         color = QColor(self._text_style.color)
@@ -1424,6 +1425,12 @@ class CanvasView(QGraphicsView):
         if self._text_edit_session is None or self._text_edit_session.layer_id != layer.id:
             return
 
+        if layer.kind == "text" and self._text_editor_item is not None:
+            if self._text_style_effects_item is not None:
+                self._text_style_effects_item.set_layer(None)
+            self._sync_text_editor_vector_styles()
+            return
+
         canvas_rect = QRectF(0, 0, self._document.canvas_width, self._document.canvas_height)
         if self._text_style_effects_item is None:
             self._text_style_effects_item = LayerStyleEffectsItem(canvas_rect)
@@ -1433,6 +1440,26 @@ class CanvasView(QGraphicsView):
         source_item = self._layer_items.get(layer.id)
         if source_item is not None:
             self._text_style_effects_item.setZValue(source_item.zValue())
+
+    def _sync_text_editor_vector_styles(self) -> None:
+        if self._text_editor_item is None:
+            return
+        layer = None
+        if (
+            self._document is not None
+            and self._text_edit_session is not None
+            and self._text_edit_session.layer_id is not None
+        ):
+            layer = self._document.layer_by_id(self._text_edit_session.layer_id)
+
+        styles = []
+        if layer is not None and layer.styles.visible:
+            styles = [
+                style
+                for style in layer.styles.styles
+                if style.enabled and style.visible
+            ]
+        self._text_editor_item.set_vector_style_effects(styles, self._text_style.anti_alias)
 
     def _emit_text_content_changed(self) -> None:
         if self._text_editor_item is not None:

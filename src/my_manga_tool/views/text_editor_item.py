@@ -4,6 +4,10 @@ from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QKeyEvent, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QGraphicsTextItem, QStyle, QStyleOptionGraphicsItem, QWidget
 
+from ..models.layer_style import LayerStyle, LayerStyleKind
+from ..models.text import TextAntiAliasMode
+from ..services.text_layer_vector_renderer import TextLayerVectorRenderer
+
 
 class TextEditorItem(QGraphicsTextItem):
     commit_requested = Signal()
@@ -16,6 +20,9 @@ class TextEditorItem(QGraphicsTextItem):
         super().__init__(parent)
         self._frame_rect = QRectF()
         self._overflow = False
+        self._style_effects: list[LayerStyle] = []
+        self._anti_alias = TextAntiAliasMode.SMOOTH
+        self._vector_renderer = TextLayerVectorRenderer()
         self.setTextInteractionFlags(Qt.TextInteractionFlag.TextEditorInteraction)
         self.setFlag(QGraphicsTextItem.GraphicsItemFlag.ItemIsFocusable, True)
         self.setAcceptHoverEvents(True)
@@ -30,12 +37,24 @@ class TextEditorItem(QGraphicsTextItem):
     def frame_rect(self) -> QRectF:
         return QRectF(self._frame_rect)
 
+    def set_vector_style_effects(
+        self,
+        styles: list[LayerStyle],
+        anti_alias: TextAntiAliasMode,
+    ) -> None:
+        self.prepareGeometryChange()
+        self._style_effects = list(styles)
+        self._anti_alias = anti_alias
+        self.update()
+
     def paint(
         self,
         painter: QPainter,
         option: QStyleOptionGraphicsItem,
         widget: QWidget | None = None,
     ) -> None:
+        self._paint_vector_style_effects(painter)
+
         text_option = QStyleOptionGraphicsItem(option)
         text_option.state &= ~QStyle.StateFlag.State_HasFocus
         painter.save()
@@ -71,12 +90,61 @@ class TextEditorItem(QGraphicsTextItem):
         painter.drawPath(self._rotate_arrow_path(rotate_center))
         painter.restore()
 
+    def _paint_vector_style_effects(self, painter: QPainter) -> None:
+        if not self._style_effects or self._frame_rect.isNull():
+            return
+
+        text_path = self._text_path()
+        if text_path.isEmpty():
+            return
+
+        self._vector_renderer.paint_path(
+            painter,
+            text_path,
+            self._frame_rect,
+            self.defaultTextColor(),
+            self._style_effects,
+            self._anti_alias,
+            effects_only=True,
+        )
+
+    def _text_path(self) -> QPainterPath:
+        path = QPainterPath()
+        font = self.font()
+        layout = self.document().documentLayout()
+        block = self.document().begin()
+
+        while block.isValid():
+            block_rect = layout.blockBoundingRect(block)
+            block_text = block.text()
+            text_layout = block.layout()
+            for index in range(text_layout.lineCount()):
+                line = text_layout.lineAt(index)
+                line_rect = line.naturalTextRect().translated(block_rect.topLeft())
+                if not line_rect.intersects(self._frame_rect):
+                    continue
+                text = block_text[line.textStart() : line.textStart() + line.textLength()]
+                if not text:
+                    continue
+                baseline = block_rect.topLeft() + line.position() + QPointF(0, line.ascent())
+                path.addText(baseline, font, text)
+            block = block.next()
+
+        path.setFillRule(Qt.FillRule.WindingFill)
+        return path
+
     def boundingRect(self) -> QRectF:  # noqa: N802 - Qt override.
+        style_padding = self._style_padding()
         return (
             super()
             .boundingRect()
             .united(self._frame_rect)
-            .adjusted(-10, -self.ROTATE_DISTANCE - 10, 10, 10)
+            .adjusted(
+                -10 - style_padding,
+                -self.ROTATE_DISTANCE - 10 - style_padding,
+                10 + style_padding,
+                10 + style_padding,
+            )
         )
 
     def handle_at(self, local_pos: QPointF) -> str | None:
@@ -161,6 +229,24 @@ class TextEditorItem(QGraphicsTextItem):
         )
         all_points = corner_points + mid_points
         return tuple(QRectF(point.x() - half, point.y() - half, size, size) for point in all_points)
+
+    def _style_padding(self) -> float:
+        padding = 0.0
+        for style in self._style_effects:
+            if not style.enabled or not style.visible:
+                continue
+            if style.kind != LayerStyleKind.STROKE:
+                continue
+            try:
+                size = float(style.settings.get("size", 0))
+            except (TypeError, ValueError):
+                size = 0.0
+            position = str(style.settings.get("position", "outside"))
+            if position == "outside":
+                padding = max(padding, size * 2.0)
+            elif position == "center":
+                padding = max(padding, size)
+        return padding
 
     def _rotate_arrow_path(self, center: QPointF) -> QPainterPath:
         path = QPainterPath()
