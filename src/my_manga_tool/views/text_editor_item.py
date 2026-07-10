@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+from math import ceil
+
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QKeyEvent, QPainter, QPainterPath, QPen, QPicture
+from PySide6.QtGui import QColor, QImage, QKeyEvent, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QGraphicsTextItem, QStyle, QStyleOptionGraphicsItem, QWidget
 
 from ..models.layer_style import LayerStyle, LayerStyleKind
@@ -27,11 +29,25 @@ class TextEditorItem(QGraphicsTextItem):
         self._path_cache_key: tuple[object, ...] | None = None
         self._path_cache = QPainterPath()
         self._preview_cache_key: tuple[object, ...] | None = None
-        self._preview_cache = QPicture()
+        self._preview_cache = QImage()
+        self._preview_cache_rect = QRectF()
+        self.document().contentsChanged.connect(self._invalidate_vector_cache)
         self.setTextInteractionFlags(Qt.TextInteractionFlag.TextEditorInteraction)
         self.setFlag(QGraphicsTextItem.GraphicsItemFlag.ItemIsFocusable, True)
         self.setAcceptHoverEvents(True)
         self.setZValue(2800)
+
+    def setFont(self, font) -> None:  # noqa: N802 - Qt override.
+        super().setFont(font)
+        self._invalidate_vector_cache()
+
+    def setPlainText(self, text: str) -> None:  # noqa: N802 - Qt override.
+        super().setPlainText(text)
+        self._invalidate_vector_cache()
+
+    def setTextWidth(self, width: float) -> None:  # noqa: N802 - Qt override.
+        super().setTextWidth(width)
+        self._invalidate_vector_cache()
 
     def set_frame_rect(self, rect: QRectF, overflow: bool = False) -> None:
         self.prepareGeometryChange()
@@ -62,15 +78,18 @@ class TextEditorItem(QGraphicsTextItem):
         option: QStyleOptionGraphicsItem,
         widget: QWidget | None = None,
     ) -> None:
-        text_option = QStyleOptionGraphicsItem(option)
-        text_option.state &= ~QStyle.StateFlag.State_HasFocus
-        painter.save()
-        if not self._frame_rect.isNull():
-            painter.setClipRect(self._frame_rect)
-        super().paint(painter, text_option, widget)
-        painter.restore()
-
-        self._paint_vector_style_effects(painter)
+        if self._style_effects:
+            self._paint_vector_style_effects(painter)
+            self._paint_text_selection(painter)
+            self._paint_text_caret(painter)
+        else:
+            text_option = QStyleOptionGraphicsItem(option)
+            text_option.state &= ~QStyle.StateFlag.State_HasFocus
+            painter.save()
+            if not self._frame_rect.isNull():
+                painter.setClipRect(self._frame_rect)
+            super().paint(painter, text_option, widget)
+            painter.restore()
 
         if self._frame_rect.isNull():
             return
@@ -107,7 +126,10 @@ class TextEditorItem(QGraphicsTextItem):
         if text_path.isEmpty():
             return
 
-        painter.drawPicture(QPointF(0, 0), self._vector_preview_picture(text_path))
+        image = self._vector_preview_image(painter, text_path)
+        if image.isNull():
+            return
+        painter.drawImage(self._preview_cache_rect, image)
 
     def _text_path(self) -> QPainterPath:
         key = self._text_path_key()
@@ -141,13 +163,26 @@ class TextEditorItem(QGraphicsTextItem):
         self._preview_cache_key = None
         return QPainterPath(path)
 
-    def _vector_preview_picture(self, text_path: QPainterPath) -> QPicture:
-        key = self._vector_preview_key()
+    def _vector_preview_image(self, painter: QPainter, text_path: QPainterPath) -> QImage:
+        bounds = self._vector_preview_bounds()
+        if bounds.isEmpty():
+            return QImage()
+
+        scale = self._device_scale(painter)
+        key = self._vector_preview_key(scale, bounds)
         if self._preview_cache_key == key:
             return self._preview_cache
 
-        picture = QPicture()
-        picture_painter = QPainter(picture)
+        image = QImage(
+            max(1, ceil(bounds.width() * scale)),
+            max(1, ceil(bounds.height() * scale)),
+            QImage.Format.Format_ARGB32_Premultiplied,
+        )
+        image.fill(Qt.GlobalColor.transparent)
+
+        picture_painter = QPainter(image)
+        picture_painter.scale(scale, scale)
+        picture_painter.translate(-bounds.left(), -bounds.top())
         self._vector_renderer.paint_path(
             picture_painter,
             text_path,
@@ -160,7 +195,8 @@ class TextEditorItem(QGraphicsTextItem):
         picture_painter.end()
 
         self._preview_cache_key = key
-        self._preview_cache = picture
+        self._preview_cache = image
+        self._preview_cache_rect = QRectF(bounds)
         return self._preview_cache
 
     def _text_path_key(self) -> tuple[object, ...]:
@@ -175,9 +211,14 @@ class TextEditorItem(QGraphicsTextItem):
             self._frame_rect.height(),
         )
 
-    def _vector_preview_key(self) -> tuple[object, ...]:
+    def _vector_preview_key(self, scale: float, bounds: QRectF) -> tuple[object, ...]:
         return (
             self._text_path_key(),
+            scale,
+            bounds.x(),
+            bounds.y(),
+            bounds.width(),
+            bounds.height(),
             self._vector_fill_color.name(QColor.NameFormat.HexArgb),
             self._anti_alias.value,
             self._style_signature(),
@@ -198,6 +239,105 @@ class TextEditorItem(QGraphicsTextItem):
     def _invalidate_vector_cache(self) -> None:
         self._path_cache_key = None
         self._preview_cache_key = None
+
+    def _vector_preview_bounds(self) -> QRectF:
+        padding = self._style_padding()
+        return self._frame_rect.adjusted(-padding, -padding, padding, padding)
+
+    def _device_scale(self, painter: QPainter) -> float:
+        transform = painter.worldTransform()
+        scale_x = (transform.m11() ** 2 + transform.m21() ** 2) ** 0.5
+        scale_y = (transform.m12() ** 2 + transform.m22() ** 2) ** 0.5
+        scale = max(0.5, min(3.0, max(scale_x, scale_y)))
+        return round(scale * 4.0) / 4.0
+
+    def _paint_text_caret(self, painter: QPainter) -> None:
+        if not self.hasFocus() or self.textCursor().hasSelection():
+            return
+        rect = self._cursor_rect(self.textCursor().position())
+        if rect.isNull():
+            return
+        painter.save()
+        painter.setClipRect(self._frame_rect)
+        painter.setPen(QPen(QColor("#f4fffb"), 1.2))
+        painter.drawLine(rect.topLeft(), rect.bottomLeft())
+        painter.restore()
+
+    def _paint_text_selection(self, painter: QPainter) -> None:
+        cursor = self.textCursor()
+        if not cursor.hasSelection():
+            return
+
+        start = min(cursor.selectionStart(), cursor.selectionEnd())
+        end = max(cursor.selectionStart(), cursor.selectionEnd())
+        painter.save()
+        painter.setClipRect(self._frame_rect)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(54, 194, 143, 70))
+        for rect in self._selection_rects(start, end):
+            painter.drawRect(rect)
+        painter.restore()
+
+    def _selection_rects(self, start: int, end: int) -> list[QRectF]:
+        rects: list[QRectF] = []
+        layout = self.document().documentLayout()
+        block = self.document().begin()
+        while block.isValid():
+            block_start = block.position()
+            block_end = block_start + block.length()
+            if block_end < start:
+                block = block.next()
+                continue
+            if block_start > end:
+                break
+
+            block_rect = layout.blockBoundingRect(block)
+            text_layout = block.layout()
+            for index in range(text_layout.lineCount()):
+                line = text_layout.lineAt(index)
+                line_start = block_start + line.textStart()
+                line_end = line_start + line.textLength()
+                if line_end < start or line_start > end:
+                    continue
+                left_pos = max(start, line_start) - block_start
+                right_pos = min(end, line_end) - block_start
+                left_x = self._cursor_x(line, left_pos)
+                right_x = self._cursor_x(line, right_pos)
+                top_left = block_rect.topLeft() + line.position()
+                rects.append(
+                    QRectF(
+                        top_left.x() + min(left_x, right_x),
+                        top_left.y(),
+                        abs(right_x - left_x),
+                        line.height(),
+                    ).intersected(self._frame_rect)
+                )
+            block = block.next()
+        return [rect for rect in rects if not rect.isEmpty()]
+
+    def _cursor_rect(self, position: int) -> QRectF:
+        layout = self.document().documentLayout()
+        block = self.document().findBlock(position)
+        if not block.isValid():
+            return QRectF()
+
+        block_position = block.position()
+        relative_position = max(0, position - block_position)
+        text_layout = block.layout()
+        if text_layout.lineCount() == 0:
+            return QRectF()
+
+        line = text_layout.lineForTextPosition(relative_position)
+        x = self._cursor_x(line, relative_position)
+        block_rect = layout.blockBoundingRect(block)
+        top_left = block_rect.topLeft() + line.position()
+        return QRectF(top_left.x() + x, top_left.y(), 1.0, line.height()).intersected(self._frame_rect)
+
+    def _cursor_x(self, line, relative_position: int) -> float:
+        value = line.cursorToX(relative_position)
+        if isinstance(value, tuple):
+            return float(value[0])
+        return float(value)
 
     def boundingRect(self) -> QRectF:  # noqa: N802 - Qt override.
         style_padding = self._style_padding()
@@ -309,9 +449,9 @@ class TextEditorItem(QGraphicsTextItem):
                 size = 0.0
             position = str(style.settings.get("position", "outside"))
             if position == "outside":
-                padding = max(padding, size * 2.0)
+                padding = max(padding, size + 2.0)
             elif position == "center":
-                padding = max(padding, size)
+                padding = max(padding, size / 2.0 + 2.0)
         return padding
 
     def _rotate_arrow_path(self, center: QPointF) -> QPainterPath:
