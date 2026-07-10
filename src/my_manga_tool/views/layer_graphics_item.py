@@ -2,12 +2,13 @@ from __future__ import annotations
 
 from math import cos, radians, sin
 
-from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QGraphicsItem, QStyleOptionGraphicsItem, QWidget
 
 from ..models.layer import LayerModel
 from ..services.document_renderer import DocumentRenderer, LayerRender
+from ..services.text_layer_vector_renderer import TextLayerVectorRenderer
 
 
 HANDLE_SIZE = 10.0
@@ -21,6 +22,7 @@ class LayerGraphicsItem(QGraphicsItem):
         self._canvas_rect = QRectF(canvas_rect)
         self._selected = False
         self._renderer = DocumentRenderer()
+        self._text_vector_renderer = TextLayerVectorRenderer()
         self._render: LayerRender | None = None
         self._visual_bounds_cache = QRectF()
         self.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
@@ -38,7 +40,7 @@ class LayerGraphicsItem(QGraphicsItem):
 
     def sync_from_model(self) -> None:
         self.prepareGeometryChange()
-        self._render = self._renderer.layer_render(self.layer)
+        self._render = self._display_render()
         self._visual_bounds_cache = self._renderer.layer_visual_bounds(self.layer, self._render)
         bounds = self._visual_bounds()
         self.setPos(bounds.topLeft())
@@ -77,19 +79,70 @@ class LayerGraphicsItem(QGraphicsItem):
         if render.image.isNull():
             return
 
+        if self._uses_vector_text():
+            self._paint_vector_text_layer(painter, bounds, render, effects_only=False)
+        else:
+            painter.save()
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            painter.setClipRect(self._canvas_rect.translated(-bounds.left(), -bounds.top()))
+            painter.setOpacity(max(0.0, min(1.0, self.layer.opacity)))
+            painter.translate(local_center)
+            painter.rotate(transform.rotation_degrees)
+            painter.scale(x_sign, y_sign)
+            painter.drawImage(self._renderer.layer_draw_rect(self.layer, render), render.image)
+            painter.restore()
+
+        if self._selected:
+            self._paint_selection(painter, self._selection_rect())
+
+    def _display_render(self) -> LayerRender:
+        if not self._uses_vector_text():
+            return self._renderer.layer_render(self.layer)
+
+        base = self._renderer.layer_render(self.layer, include_styles=False)
+        return LayerRender(
+            base.image,
+            self._renderer.style_padding(self.layer),
+            base.source_width,
+            base.source_height,
+        )
+
+    def _uses_vector_text(self) -> bool:
+        return self.layer.kind == "text" and self.layer.text is not None and self.layer.clip_path is None
+
+    def _paint_vector_text_layer(
+        self,
+        painter: QPainter,
+        bounds: QRectF,
+        render: LayerRender,
+        *,
+        effects_only: bool,
+    ) -> None:
+        transform = self.layer.transform
+        width = max(0.01, abs(transform.width))
+        height = max(0.01, abs(transform.height))
+        source_width = max(1, render.source_width)
+        source_height = max(1, render.source_height)
+        local_center = QPointF(transform.center_x - bounds.left(), transform.center_y - bounds.top())
+        x_sign = -1 if transform.width < 0 else 1
+        y_sign = -1 if transform.height < 0 else 1
+
         painter.save()
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, self.layer.kind != "text")
         painter.setClipRect(self._canvas_rect.translated(-bounds.left(), -bounds.top()))
         painter.setOpacity(max(0.0, min(1.0, self.layer.opacity)))
         painter.translate(local_center)
         painter.rotate(transform.rotation_degrees)
         painter.scale(x_sign, y_sign)
-        painter.drawImage(self._renderer.layer_draw_rect(self.layer, render), render.image)
+        painter.translate(-width / 2, -height / 2)
+        painter.scale(width / source_width, height / source_height)
+        self._text_vector_renderer.paint_layer(
+            painter,
+            self.layer,
+            QSize(source_width, source_height),
+            effects_only=effects_only,
+        )
         painter.restore()
-
-        if self._selected:
-            self._paint_selection(painter, self._selection_rect())
 
     def _visual_bounds(self) -> QRectF:
         if self._visual_bounds_cache.isNull():
@@ -218,6 +271,7 @@ class LayerStyleEffectsItem(QGraphicsItem):
         self.layer: LayerModel | None = None
         self._canvas_rect = QRectF(canvas_rect)
         self._renderer = DocumentRenderer()
+        self._text_vector_renderer = TextLayerVectorRenderer()
         self._render: LayerRender | None = None
         self._visual_bounds_cache = QRectF()
         self.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
@@ -231,7 +285,7 @@ class LayerStyleEffectsItem(QGraphicsItem):
             self.setVisible(False)
             return
 
-        self._render = self._renderer.layer_style_effects_render(layer)
+        self._render = self._display_render(layer)
         self._visual_bounds_cache = self._renderer.layer_visual_bounds(layer, self._render)
         self.setPos(self._visual_bounds_cache.topLeft())
         has_visible_styles = layer.styles.visible and any(
@@ -264,13 +318,60 @@ class LayerStyleEffectsItem(QGraphicsItem):
         x_sign = -1 if transform.width < 0 else 1
         y_sign = -1 if transform.height < 0 else 1
 
+        if self._uses_vector_text(self.layer):
+            self._paint_vector_text_effects(painter, bounds, self._render)
+        else:
+            painter.save()
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            painter.setClipRect(self._canvas_rect.translated(-bounds.left(), -bounds.top()))
+            painter.setOpacity(max(0.0, min(1.0, self.layer.opacity)))
+            painter.translate(local_center)
+            painter.rotate(transform.rotation_degrees)
+            painter.scale(x_sign, y_sign)
+            painter.drawImage(self._renderer.layer_draw_rect(self.layer, self._render), self._render.image)
+            painter.restore()
+
+    def _display_render(self, layer: LayerModel) -> LayerRender:
+        if not self._uses_vector_text(layer):
+            return self._renderer.layer_style_effects_render(layer)
+
+        base = self._renderer.layer_render(layer, include_styles=False)
+        return LayerRender(
+            base.image,
+            self._renderer.style_padding(layer),
+            base.source_width,
+            base.source_height,
+        )
+
+    def _uses_vector_text(self, layer: LayerModel) -> bool:
+        return layer.kind == "text" and layer.text is not None and layer.clip_path is None
+
+    def _paint_vector_text_effects(self, painter: QPainter, bounds: QRectF, render: LayerRender) -> None:
+        if self.layer is None:
+            return
+
+        transform = self.layer.transform
+        width = max(0.01, abs(transform.width))
+        height = max(0.01, abs(transform.height))
+        source_width = max(1, render.source_width)
+        source_height = max(1, render.source_height)
+        local_center = QPointF(transform.center_x - bounds.left(), transform.center_y - bounds.top())
+        x_sign = -1 if transform.width < 0 else 1
+        y_sign = -1 if transform.height < 0 else 1
+
         painter.save()
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, self.layer.kind != "text")
         painter.setClipRect(self._canvas_rect.translated(-bounds.left(), -bounds.top()))
         painter.setOpacity(max(0.0, min(1.0, self.layer.opacity)))
         painter.translate(local_center)
         painter.rotate(transform.rotation_degrees)
         painter.scale(x_sign, y_sign)
-        painter.drawImage(self._renderer.layer_draw_rect(self.layer, self._render), self._render.image)
+        painter.translate(-width / 2, -height / 2)
+        painter.scale(width / source_width, height / source_height)
+        self._text_vector_renderer.paint_layer(
+            painter,
+            self.layer,
+            QSize(source_width, source_height),
+            effects_only=True,
+        )
         painter.restore()

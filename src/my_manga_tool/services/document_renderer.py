@@ -12,6 +12,7 @@ from ..models.gradient import gradient_from_settings
 from ..models.layer import LayerModel
 from ..models.layer_style import LayerStyle, LayerStyleKind
 from .gradient_renderer import GradientRenderer
+from .text_layer_vector_renderer import TextLayerVectorRenderer
 from .text_engine import TextEngine
 
 
@@ -30,6 +31,7 @@ class DocumentRenderer:
     def __init__(self) -> None:
         self._text_engine = TextEngine()
         self._gradient_renderer = GradientRenderer()
+        self._text_vector_renderer = TextLayerVectorRenderer()
 
     def render_composite(self, document: DocumentModel) -> QImage:
         image = QImage(
@@ -98,6 +100,9 @@ class DocumentRenderer:
             image.height(),
         )
 
+    def style_padding(self, layer: LayerModel) -> int:
+        return self._style_padding(layer)
+
     def layer_draw_rect(self, layer: LayerModel, render: LayerRender | None = None) -> QRectF:
         render = render or self.layer_render(layer)
         transform = layer.transform
@@ -157,6 +162,10 @@ class DocumentRenderer:
         return self._transformed_local_rect_bounds(layer, local_rect)
 
     def paint_layer(self, painter: QPainter, layer: LayerModel, include_styles: bool = True) -> None:
+        if layer.kind == "text" and layer.text is not None and layer.clip_path is None:
+            self._paint_text_layer_vector(painter, layer, include_styles)
+            return
+
         render = self.layer_render(layer, include_styles)
         if render.image.isNull():
             return
@@ -171,6 +180,29 @@ class DocumentRenderer:
         painter.rotate(transform.rotation_degrees)
         painter.scale(x_sign, y_sign)
         painter.drawImage(self.layer_draw_rect(layer, render), render.image)
+        painter.restore()
+
+    def _paint_text_layer_vector(self, painter: QPainter, layer: LayerModel, include_styles: bool) -> None:
+        transform = layer.transform
+        width = max(0.01, abs(transform.width))
+        height = max(0.01, abs(transform.height))
+        source_size = QSize(max(1, round(width)), max(1, round(height)))
+        x_sign = -1 if transform.width < 0 else 1
+        y_sign = -1 if transform.height < 0 else 1
+
+        painter.save()
+        painter.setOpacity(max(0.0, min(1.0, layer.opacity)))
+        painter.translate(transform.center_x, transform.center_y)
+        painter.rotate(transform.rotation_degrees)
+        painter.scale(x_sign, y_sign)
+        painter.translate(-width / 2, -height / 2)
+        painter.scale(width / source_size.width(), height / source_size.height())
+        self._text_vector_renderer.paint_layer(
+            painter,
+            layer,
+            source_size,
+            include_styles=include_styles,
+        )
         painter.restore()
 
     def _configure_painter(self, painter: QPainter) -> None:

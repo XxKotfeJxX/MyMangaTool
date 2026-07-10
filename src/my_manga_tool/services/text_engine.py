@@ -111,6 +111,7 @@ class TextEngine:
             return QPainterPath(cached)
 
         width = size.width()
+        frame_rect = QRectF(0, 0, width, size.height())
         document = self._build_document(text_data, width)
         path = QPainterPath()
         font = self._font(text_data)
@@ -123,6 +124,9 @@ class TextEngine:
             text_layout = block.layout()
             for index in range(text_layout.lineCount()):
                 line = text_layout.lineAt(index)
+                line_rect = line.naturalTextRect().translated(block_rect.topLeft())
+                if not line_rect.intersects(frame_rect):
+                    continue
                 text = block_text[line.textStart() : line.textStart() + line.textLength()]
                 if not text:
                     continue
