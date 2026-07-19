@@ -2,39 +2,48 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from psd_tools import PSDImage
-from psd_tools.api.layers import PixelLayer
-
 from ..config.paths import default_save_directory
 from ..models.document import DocumentModel
 from ..models.save_options import SaveOptions
 from ..utils.qt_image import qimage_to_pil
 from .document_renderer import DocumentRenderer
 from .exceptions import DocumentSaveError
+from .psd_exporter import PsdExporter
 
 
 class DocumentSaver:
     def __init__(self) -> None:
         self._renderer = DocumentRenderer()
+        self._psd_exporter = PsdExporter(self._renderer)
 
     def save_default(self, document: DocumentModel) -> Path:
         directory = default_save_directory()
-        suffix = ".psd" if document.has_multiple_layers() else ".jpg"
+        source_is_photoshop = (
+            document.format_name.upper() in {"PSD", "PSB"}
+            or document.psd is not None
+        )
+        if source_is_photoshop or document.has_multiple_layers():
+            suffix = ".psb" if self._requires_psb(document) else ".psd"
+        else:
+            suffix = ".jpg"
         target = directory / f"{self._safe_stem(document)}{suffix}"
-        format_name = "PSD" if suffix == ".psd" else "JPEG"
+        format_name = "PSB" if suffix == ".psb" else ("PSD" if suffix == ".psd" else "JPEG")
         return self.save_as(document, SaveOptions(target, format_name, 100))
 
     def save_as(self, document: DocumentModel, options: SaveOptions) -> Path:
         target = self._target_with_suffix(options.path, options.format_name)
-        target.parent.mkdir(parents=True, exist_ok=True)
         format_name = options.format_name.upper()
+        if format_name == "PSD" and self._requires_psb(document):
+            target = target.with_suffix(".psb")
+            format_name = "PSB"
+        target.parent.mkdir(parents=True, exist_ok=True)
 
         try:
             if format_name in {"JPG", "JPEG"}:
                 self._save_jpeg(document, target, options.quality)
             elif format_name == "PNG":
                 self._save_png(document, target)
-            elif format_name == "PSD":
+            elif format_name in {"PSD", "PSB"}:
                 self._save_psd(document, target)
             else:
                 raise DocumentSaveError(
@@ -63,26 +72,7 @@ class DocumentSaver:
         composite.save(str(target), "PNG")
 
     def _save_psd(self, document: DocumentModel, target: Path) -> None:
-        psd = PSDImage.new(
-            "RGBA",
-            (document.canvas_width, document.canvas_height),
-            (255, 255, 255, 255),
-        )
-
-        for layer in reversed(document.layers):
-            layer_canvas = self._renderer.render_layer_canvas(document, layer)
-            pil_layer, left, top = self._cropped_layer_image(qimage_to_pil(layer_canvas))
-            psd_layer = PixelLayer.frompil(
-                pil_layer,
-                psd,
-                name=layer.name,
-                top=top,
-                left=left,
-            )
-            psd_layer.visible = layer.visible
-            psd.append(psd_layer)
-
-        psd.save(target, encoding="utf-8")
+        self._psd_exporter.save(document, target)
 
     def _cropped_layer_image(self, pil_image):
         from PIL import Image
@@ -100,6 +90,7 @@ class DocumentSaver:
             "JPG": ".jpg",
             "PNG": ".png",
             "PSD": ".psd",
+            "PSB": ".psb",
         }
         suffix = suffix_by_format.get(format_name.upper())
         if suffix is None:
@@ -110,3 +101,10 @@ class DocumentSaver:
         if document.path is not None and document.path.stem:
             return document.path.stem
         return "bez-nazvy"
+
+    def _requires_psb(self, document: DocumentModel) -> bool:
+        return bool(
+            document.canvas_width > 30_000
+            or document.canvas_height > 30_000
+            or (document.psd is not None and document.psd.version == 2)
+        )

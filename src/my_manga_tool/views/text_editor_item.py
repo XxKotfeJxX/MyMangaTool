@@ -1,14 +1,28 @@
 from __future__ import annotations
 
-from math import ceil
+from math import ceil, hypot, sqrt
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QImage, QKeyEvent, QPainter, QPainterPath, QPen
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QImage,
+    QKeyEvent,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QTextCharFormat,
+    QTextCursor,
+)
 from PySide6.QtWidgets import QGraphicsTextItem, QStyle, QStyleOptionGraphicsItem, QWidget
 
 from ..models.layer_style import LayerStyle, LayerStyleKind
+from ..models.glow import glow_padding
 from ..models.text import TextAntiAliasMode
 from ..services.text_layer_vector_renderer import TextLayerVectorRenderer
+
+
+TEXT_PREVIEW_MAX_PIXELS = 4_000_000
 
 
 class TextEditorItem(QGraphicsTextItem):
@@ -21,16 +35,26 @@ class TextEditorItem(QGraphicsTextItem):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self._frame_rect = QRectF()
+        self._canvas_scene_rect = QRectF()
         self._overflow = False
         self._style_effects: list[LayerStyle] = []
         self._anti_alias = TextAntiAliasMode.SMOOTH
         self._vector_fill_color = QColor("#000000")
         self._vector_renderer = TextLayerVectorRenderer()
+        self._appearance_key: tuple[str, int] | None = None
+        self._external_text_path: QPainterPath | None = None
+        self._external_path_revision = 0
         self._path_cache_key: tuple[object, ...] | None = None
         self._path_cache = QPainterPath()
         self._preview_cache_key: tuple[object, ...] | None = None
         self._preview_cache = QImage()
         self._preview_cache_rect = QRectF()
+        self._interactive_transform = False
+        self._interactive_device_scale: float | None = None
+        self._interactive_transform_mode = ""
+        self._interactive_snapshot = QImage()
+        self._interactive_snapshot_rect = QRectF()
+        self._interactive_snapshot_frame = QRectF()
         self.document().contentsChanged.connect(self._invalidate_vector_cache)
         self.setTextInteractionFlags(Qt.TextInteractionFlag.TextEditorInteraction)
         self.setFlag(QGraphicsTextItem.GraphicsItemFlag.ItemIsFocusable, True)
@@ -39,10 +63,37 @@ class TextEditorItem(QGraphicsTextItem):
 
     def setFont(self, font) -> None:  # noqa: N802 - Qt override.
         super().setFont(font)
+        self._appearance_key = None
         self._invalidate_vector_cache()
+
+    def set_text_appearance(self, font: QFont, color: QColor) -> None:
+        """Apply one text style to both existing glyphs and future input."""
+
+        key = (font.toString(), color.rgba())
+        if self._appearance_key == key:
+            return
+
+        self.setFont(font)
+        self.setDefaultTextColor(color)
+
+        char_format = QTextCharFormat()
+        char_format.setFont(font)
+        char_format.setForeground(color)
+
+        document_cursor = QTextCursor(self.document())
+        document_cursor.select(QTextCursor.SelectionType.Document)
+        document_cursor.mergeCharFormat(char_format)
+
+        active_cursor = self.textCursor()
+        active_cursor.mergeCharFormat(char_format)
+        self.setTextCursor(active_cursor)
+        self._appearance_key = key
+        self._invalidate_vector_cache()
+        self.update()
 
     def setPlainText(self, text: str) -> None:  # noqa: N802 - Qt override.
         super().setPlainText(text)
+        self._appearance_key = None
         self._invalidate_vector_cache()
 
     def setTextWidth(self, width: float) -> None:  # noqa: N802 - Qt override.
@@ -59,18 +110,69 @@ class TextEditorItem(QGraphicsTextItem):
     def frame_rect(self) -> QRectF:
         return QRectF(self._frame_rect)
 
+    def set_canvas_rect(self, rect: QRectF) -> None:
+        if self._canvas_scene_rect == rect:
+            return
+        self.prepareGeometryChange()
+        self._canvas_scene_rect = QRectF(rect)
+        self._preview_cache_key = None
+        self.update()
+
     def set_vector_style_effects(
         self,
         styles: list[LayerStyle],
         anti_alias: TextAntiAliasMode,
         fill_color: QColor,
+        text_path: QPainterPath | None = None,
     ) -> None:
         self.prepareGeometryChange()
         self._style_effects = list(styles)
         self._anti_alias = anti_alias
         self._vector_fill_color = QColor(fill_color)
+        self._external_text_path = QPainterPath(text_path) if text_path is not None else None
+        self._external_path_revision += 1
+        self._path_cache_key = None
         self._preview_cache_key = None
         self.update()
+
+    def begin_interactive_transform(self, mode: str = "move") -> None:
+        if self._interactive_transform:
+            return
+        self._interactive_transform = True
+        self._interactive_transform_mode = str(mode)
+        self._interactive_device_scale = None
+        self._interactive_snapshot = QImage()
+        self._interactive_snapshot_rect = QRectF()
+        self._interactive_snapshot_frame = QRectF(self._frame_rect)
+        if self._interactive_transform_mode == "resize" and not self._preview_cache.isNull():
+            full_bounds = self._frame_rect.adjusted(
+                -self._style_padding(),
+                -self._style_padding(),
+                self._style_padding(),
+                self._style_padding(),
+            )
+            if self._preview_cache_rect.contains(full_bounds):
+                self._interactive_snapshot = self._preview_cache
+                self._interactive_snapshot_rect = QRectF(self._preview_cache_rect)
+        self._preview_cache_key = None
+        self._vector_renderer.set_interactive_transform(True)
+        self.update()
+
+    def end_interactive_transform(self) -> None:
+        if not self._interactive_transform:
+            return
+        self._interactive_transform = False
+        self._interactive_device_scale = None
+        self._interactive_transform_mode = ""
+        self._interactive_snapshot = QImage()
+        self._interactive_snapshot_rect = QRectF()
+        self._interactive_snapshot_frame = QRectF()
+        self._preview_cache_key = None
+        self._vector_renderer.set_interactive_transform(False)
+        self.update()
+
+    def is_interactive_resize(self) -> bool:
+        return self._interactive_transform and self._interactive_transform_mode == "resize"
 
     def paint(
         self,
@@ -78,16 +180,20 @@ class TextEditorItem(QGraphicsTextItem):
         option: QStyleOptionGraphicsItem,
         widget: QWidget | None = None,
     ) -> None:
-        if self._style_effects:
+        if self._style_effects or self._external_text_path is not None:
+            painter.save()
+            self._clip_content_to_canvas(painter)
             self._paint_vector_style_effects(painter)
             self._paint_text_selection(painter)
             self._paint_text_caret(painter)
+            painter.restore()
         else:
             text_option = QStyleOptionGraphicsItem(option)
             text_option.state &= ~QStyle.StateFlag.State_HasFocus
             painter.save()
             if not self._frame_rect.isNull():
                 painter.setClipRect(self._frame_rect)
+            self._clip_content_to_canvas(painter)
             super().paint(painter, text_option, widget)
             painter.restore()
 
@@ -119,7 +225,14 @@ class TextEditorItem(QGraphicsTextItem):
         painter.restore()
 
     def _paint_vector_style_effects(self, painter: QPainter) -> None:
-        if not self._style_effects or self._frame_rect.isNull():
+        if self._frame_rect.isNull():
+            return
+
+        if self.is_interactive_resize() and not self._interactive_snapshot.isNull():
+            painter.drawImage(
+                self._interactive_snapshot_target_rect(),
+                self._interactive_snapshot,
+            )
             return
 
         text_path = self._text_path()
@@ -130,8 +243,30 @@ class TextEditorItem(QGraphicsTextItem):
         if image.isNull():
             return
         painter.drawImage(self._preview_cache_rect, image)
+        if self.is_interactive_resize() and self._interactive_snapshot.isNull():
+            self._interactive_snapshot = image
+            self._interactive_snapshot_rect = QRectF(self._preview_cache_rect)
+            self._interactive_snapshot_frame = QRectF(self._frame_rect)
+
+    def _interactive_snapshot_target_rect(self) -> QRectF:
+        source_frame = self._interactive_snapshot_frame
+        if source_frame.isEmpty():
+            return QRectF(self._interactive_snapshot_rect)
+        scale_x = self._frame_rect.width() / max(0.01, source_frame.width())
+        scale_y = self._frame_rect.height() / max(0.01, source_frame.height())
+        return QRectF(
+            self._frame_rect.left()
+            + (self._interactive_snapshot_rect.left() - source_frame.left()) * scale_x,
+            self._frame_rect.top()
+            + (self._interactive_snapshot_rect.top() - source_frame.top()) * scale_y,
+            self._interactive_snapshot_rect.width() * scale_x,
+            self._interactive_snapshot_rect.height() * scale_y,
+        )
 
     def _text_path(self) -> QPainterPath:
+        if self._external_text_path is not None:
+            return QPainterPath(self._external_text_path)
+
         key = self._text_path_key()
         if self._path_cache_key == key:
             return QPainterPath(self._path_cache)
@@ -168,7 +303,7 @@ class TextEditorItem(QGraphicsTextItem):
         if bounds.isEmpty():
             return QImage()
 
-        scale = self._device_scale(painter)
+        scale = self._device_scale(painter, bounds)
         key = self._vector_preview_key(scale, bounds)
         if self._preview_cache_key == key:
             return self._preview_cache
@@ -183,6 +318,12 @@ class TextEditorItem(QGraphicsTextItem):
         picture_painter = QPainter(image)
         picture_painter.scale(scale, scale)
         picture_painter.translate(-bounds.left(), -bounds.top())
+        # During a transform the reusable preview must contain the complete
+        # styled text. The outer paint() call still clips it to the canvas at
+        # its current position, so nothing can leak outside while movement no
+        # longer exposes a region that was absent from the cached image.
+        if not self._interactive_transform:
+            self._clip_content_to_canvas(picture_painter)
         self._vector_renderer.paint_path(
             picture_painter,
             text_path,
@@ -201,6 +342,7 @@ class TextEditorItem(QGraphicsTextItem):
 
     def _text_path_key(self) -> tuple[object, ...]:
         return (
+            self._external_path_revision,
             self.document().revision(),
             self.toPlainText(),
             self.textWidth(),
@@ -222,6 +364,11 @@ class TextEditorItem(QGraphicsTextItem):
             self._vector_fill_color.name(QColor.NameFormat.HexArgb),
             self._anti_alias.value,
             self._style_signature(),
+            (
+                ("interactive",)
+                if self._interactive_transform
+                else self._canvas_transform_signature()
+            ),
         )
 
     def _style_signature(self) -> tuple[object, ...]:
@@ -242,14 +389,58 @@ class TextEditorItem(QGraphicsTextItem):
 
     def _vector_preview_bounds(self) -> QRectF:
         padding = self._style_padding()
-        return self._frame_rect.adjusted(-padding, -padding, padding, padding)
+        bounds = self._frame_rect.adjusted(-padding, -padding, padding, padding)
+        if self._interactive_transform:
+            return bounds
+        canvas_clip = self._canvas_clip_path()
+        if not canvas_clip.isEmpty():
+            bounds = bounds.intersected(canvas_clip.boundingRect())
+        return bounds
 
-    def _device_scale(self, painter: QPainter) -> float:
-        transform = painter.worldTransform()
-        scale_x = (transform.m11() ** 2 + transform.m21() ** 2) ** 0.5
-        scale_y = (transform.m12() ** 2 + transform.m22() ** 2) ** 0.5
+    def _canvas_clip_path(self) -> QPainterPath:
+        if self._canvas_scene_rect.isNull() or self._canvas_scene_rect.isEmpty():
+            return QPainterPath()
+        scene_path = QPainterPath()
+        scene_path.addRect(self._canvas_scene_rect)
+        return self.mapFromScene(scene_path)
+
+    def _clip_content_to_canvas(self, painter: QPainter) -> None:
+        canvas_clip = self._canvas_clip_path()
+        if not canvas_clip.isEmpty():
+            painter.setClipPath(canvas_clip, Qt.ClipOperation.IntersectClip)
+
+    def _canvas_transform_signature(self) -> tuple[float, ...]:
+        transform = self.sceneTransform()
+        return (
+            round(self._canvas_scene_rect.x(), 4),
+            round(self._canvas_scene_rect.y(), 4),
+            round(self._canvas_scene_rect.width(), 4),
+            round(self._canvas_scene_rect.height(), 4),
+            round(transform.m11(), 6),
+            round(transform.m12(), 6),
+            round(transform.m21(), 6),
+            round(transform.m22(), 6),
+            round(transform.dx(), 4),
+            round(transform.dy(), 4),
+        )
+
+    def _device_scale(self, painter: QPainter, bounds: QRectF) -> float:
+        # deviceTransform includes both canvas zoom and the screen DPR. Keep
+        # the physical-pixel scale exact within the quality/memory caps so Qt
+        # never stretches a 125% cache over a 133% view (or a DPR-1 cache on
+        # HiDPI).
+        transform = painter.deviceTransform()
+        scale_x = hypot(transform.m11(), transform.m12())
+        scale_y = hypot(transform.m21(), transform.m22())
         scale = max(0.5, min(3.0, max(scale_x, scale_y)))
-        return round(scale * 4.0) / 4.0
+        if self._interactive_transform:
+            if self._interactive_device_scale is None:
+                self._interactive_device_scale = scale
+            else:
+                scale = self._interactive_device_scale
+        area = max(1.0, bounds.width() * bounds.height())
+        scale = min(scale, sqrt(TEXT_PREVIEW_MAX_PIXELS / area))
+        return max(0.0625, scale)
 
     def _paint_text_caret(self, painter: QPainter) -> None:
         if not self.hasFocus() or self.textCursor().hasSelection():
@@ -340,18 +531,19 @@ class TextEditorItem(QGraphicsTextItem):
         return float(value)
 
     def boundingRect(self) -> QRectF:  # noqa: N802 - Qt override.
-        style_padding = self._style_padding()
-        return (
+        controls = (
             super()
             .boundingRect()
             .united(self._frame_rect)
             .adjusted(
-                -10 - style_padding,
-                -self.ROTATE_DISTANCE - 10 - style_padding,
-                10 + style_padding,
-                10 + style_padding,
+                -10,
+                -self.ROTATE_DISTANCE - 10,
+                10,
+                10,
             )
         )
+        preview = self._vector_preview_bounds()
+        return controls.united(preview) if not preview.isEmpty() else controls
 
     def handle_at(self, local_pos: QPointF) -> str | None:
         names = ("nw", "ne", "se", "sw", "n", "e", "s", "w")
@@ -390,7 +582,13 @@ class TextEditorItem(QGraphicsTextItem):
             text_layout = block.layout()
             for index in range(text_layout.lineCount()):
                 line = text_layout.lineAt(index)
-                line_rect = line.naturalTextRect().translated(block_rect.topLeft())
+                top_left = block_rect.topLeft() + line.position()
+                line_rect = QRectF(
+                    self._frame_rect.left(),
+                    top_left.y(),
+                    self._frame_rect.width(),
+                    line.height(),
+                )
                 if line_rect.adjusted(-3, -3, 3, 3).intersected(self._frame_rect).contains(local_pos):
                     return True
             block = block.next()
@@ -440,6 +638,9 @@ class TextEditorItem(QGraphicsTextItem):
         padding = 0.0
         for style in self._style_effects:
             if not style.enabled or not style.visible:
+                continue
+            if style.kind == LayerStyleKind.OUTER_GLOW:
+                padding = max(padding, glow_padding(style.settings))
                 continue
             if style.kind != LayerStyleKind.STROKE:
                 continue

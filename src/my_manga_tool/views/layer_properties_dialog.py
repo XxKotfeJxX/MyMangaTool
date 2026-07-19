@@ -27,6 +27,7 @@ from ..models.layer import LayerModel
 from ..models.gradient import GradientValue, gradient_from_settings
 from ..models.layer_style import LayerStyle, LayerStyleKind, MAX_STYLES_PER_KIND, STYLE_LABELS
 from ..services.gradient_renderer import GradientRenderer
+from .glow_style_page import GlowStylePage
 from .gradient_picker_dialog import GradientPickerDialog
 from .widgets.color_picker_dialog import GradientColorPickerDialog
 from .widgets.gradient_picker_controls import GradientPreviewButton
@@ -330,7 +331,7 @@ class LayerPropertiesDialog(QDialog):
                 row.sync_style(style)
             page_index = self._page_indexes.get(style.id)
             page = self._stack.widget(page_index) if page_index is not None else None
-            if isinstance(page, StrokeStylePage | ColorOverlayStylePage):
+            if isinstance(page, StrokeStylePage | ColorOverlayStylePage | GradientOverlayStylePage | GlowStylePage):
                 page.sync_style(style)
 
     def eventFilter(self, watched: object, event: QEvent) -> bool:  # noqa: N802 - Qt override.
@@ -421,6 +422,26 @@ class LayerPropertiesDialog(QDialog):
             return page
         if style.kind == LayerStyleKind.COLOR_OVERLAY:
             page = ColorOverlayStylePage(style, index, self)
+            page.settings_changed.connect(
+                lambda settings, style_id=style.id: self.style_settings_changed.emit(
+                    layer.id,
+                    style_id,
+                    settings,
+                )
+            )
+            return page
+        if style.kind == LayerStyleKind.GRADIENT_OVERLAY:
+            page = GradientOverlayStylePage(style, index, self)
+            page.settings_changed.connect(
+                lambda settings, style_id=style.id: self.style_settings_changed.emit(
+                    layer.id,
+                    style_id,
+                    settings,
+                )
+            )
+            return page
+        if style.kind in {LayerStyleKind.INNER_GLOW, LayerStyleKind.OUTER_GLOW}:
+            page = GlowStylePage(style, index, self)
             page.settings_changed.connect(
                 lambda settings, style_id=style.id: self.style_settings_changed.emit(
                     layer.id,
@@ -579,23 +600,39 @@ class StyleTabRow(QFrame):
         payload = f"{self._layer_id}:{self._style.id}".encode("utf-8")
         mime.setData(STYLE_MIME_TYPE, QByteArray(payload))
 
-        row_pixmap = self.grab()
-        pixmap = QPixmap(row_pixmap.size())
-        pixmap.fill(Qt.GlobalColor.transparent)
-        painter = QPainter(pixmap)
-        painter.setOpacity(0.72)
-        painter.drawPixmap(0, 0, row_pixmap)
-        painter.setOpacity(1.0)
-        painter.setPen(QPen(QColor("#36c28f"), 1.4))
-        painter.drawRoundedRect(pixmap.rect().adjusted(1, 1, -2, -2), 4, 4)
-        painter.end()
+        pixmap, hot_spot = self._drag_preview()
 
         drag = QDrag(self)
         drag.setMimeData(mime)
         drag.setPixmap(pixmap)
-        drag.setHotSpot(pixmap.rect().center())
+        drag.setHotSpot(hot_spot)
         drag.exec(Qt.DropAction.MoveAction)
         self._press_pos = None
+
+    def _drag_preview(self) -> tuple[QPixmap, QPoint]:
+        row_pixmap = self.grab()
+        pixmap = QPixmap(row_pixmap.size())
+        pixmap.setDevicePixelRatio(row_pixmap.devicePixelRatio())
+        pixmap.fill(Qt.GlobalColor.transparent)
+
+        logical_size = pixmap.deviceIndependentSize()
+        logical_rect = QRectF(0.0, 0.0, logical_size.width(), logical_size.height())
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setOpacity(0.72)
+        painter.drawPixmap(0, 0, row_pixmap)
+        painter.setOpacity(1.0)
+        painter.setPen(QPen(QColor("#36c28f"), 1.4))
+        painter.drawRoundedRect(logical_rect.adjusted(1.0, 1.0, -2.0, -2.0), 4.0, 4.0)
+        painter.end()
+
+        fallback = QPoint(round(logical_size.width() / 2.0), round(logical_size.height() / 2.0))
+        press_pos = self._press_pos if self._press_pos is not None else fallback
+        hot_spot = QPoint(
+            max(0, min(press_pos.x(), max(0, int(logical_size.width()) - 1))),
+            max(0, min(press_pos.y(), max(0, int(logical_size.height()) - 1))),
+        )
+        return pixmap, hot_spot
 
     def dragEnterEvent(self, event) -> None:  # noqa: N802 - Qt override.
         body = self._tabs_body()
@@ -1184,6 +1221,225 @@ class ColorOverlayPreview(QWidget):
             color = QColor("#36c28f")
         color.setAlphaF(max(0.0, min(1.0, float(self._settings.get("opacity", 100)) / 100.0)))
         painter.fillRect(content, color)
+        painter.restore()
+
+        painter.setPen(QPen(QColor("#44505c"), 1.0))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRoundedRect(content, 7, 7)
+        painter.end()
+
+
+class GradientOverlayStylePage(QFrame):
+    settings_changed = Signal(object)
+
+    def __init__(self, style: LayerStyle, index: int, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("LayerPropertiesPage")
+        self._updating = True
+        self._settings = self._normalized_settings(style)
+        self._gradient = gradient_from_settings(self._settings)
+        self._gradient_dialog: GradientPickerDialog | None = None
+        self._dragging_slider = False
+        self._emit_timer = QTimer(self)
+        self._emit_timer.setSingleShot(True)
+        self._emit_timer.timeout.connect(self._emit_settings_now)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(12)
+
+        title = QLabel(f"{STYLE_LABELS[LayerStyleKind.GRADIENT_OVERLAY]} {index}", self)
+        title.setObjectName("LayerPropertiesSectionTitle")
+
+        self._preview = GradientOverlayPreview(self)
+        self._preview.setFixedHeight(96)
+        self._preview.set_settings(self._settings)
+
+        self._opacity_value = QLabel("", self)
+        self._opacity_value.setObjectName("LayerPropertiesValue")
+        opacity_row, self._opacity_slider = self._slider_with_value("Непрозорість", 0, 100, self)
+        self._opacity_slider.setValue(int(self._settings["opacity"]))
+
+        self._gradient_button = GradientPreviewButton(self)
+        self._gradient_button.setObjectName("GradientOverlayButton")
+        self._gradient_button.setToolTip("Відкрити Gradient Picker")
+        self._gradient_button.clicked.connect(self._open_gradient_picker)
+
+        layout.addWidget(title)
+        layout.addWidget(self._preview)
+        layout.addWidget(opacity_row)
+        layout.addWidget(self._gradient_button)
+        layout.addStretch(1)
+
+        self._sync_ui_labels()
+        self._opacity_slider.sliderPressed.connect(self._begin_slider_drag)
+        self._opacity_slider.valueChanged.connect(lambda _value: self._on_controls_changed())
+        self._opacity_slider.sliderReleased.connect(self._finish_slider_drag)
+        self._updating = False
+
+    def _slider_with_value(
+        self,
+        label: str,
+        minimum: int,
+        maximum: int,
+        parent: QWidget,
+    ) -> tuple[QWidget, QSlider]:
+        container = QWidget(parent)
+        layout = QVBoxLayout(container)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(5)
+        header = QHBoxLayout()
+        header.addWidget(QLabel(label, container))
+        header.addStretch(1)
+        header.addWidget(self._opacity_value)
+        slider = JumpSlider(Qt.Orientation.Horizontal, container)
+        slider.setRange(minimum, maximum)
+        layout.addLayout(header)
+        layout.addWidget(slider)
+        return container, slider
+
+    def _open_gradient_picker(self) -> None:
+        if self._gradient_dialog is not None and self._gradient_dialog.isVisible():
+            self._gradient_dialog.raise_()
+            self._gradient_dialog.activateWindow()
+            return
+        active_dialog = GradientPickerDialog.active_dialog()
+        if active_dialog is not None:
+            active_dialog.raise_()
+            active_dialog.activateWindow()
+            return
+
+        dialog = GradientPickerDialog(self._gradient, self.window())
+        dialog.preview_changed.connect(self._apply_gradient_preview)
+        dialog.saved.connect(self._apply_gradient_saved)
+        dialog.canceled.connect(self._apply_gradient_canceled)
+        dialog.finished.connect(lambda _result: self._clear_gradient_dialog())
+        self._gradient_dialog = dialog
+
+        parent_window = self.window()
+        if parent_window is not None:
+            parent_geometry = parent_window.geometry()
+            dialog.resize(
+                min(max(520, int(parent_geometry.width() * 0.42)), int(parent_geometry.width() * 0.8)),
+                min(max(430, int(parent_geometry.height() * 0.58)), int(parent_geometry.height() * 0.8)),
+            )
+            position = parent_geometry.topLeft() + QPoint(24, 24)
+            dialog.move(dialog.clamped_window_pos(position))
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
+    def _on_controls_changed(self) -> None:
+        if self._updating:
+            return
+        next_settings = {
+            "opacity": self._opacity_slider.value(),
+            "gradient": self._gradient.to_dict(),
+        }
+        if next_settings == self._settings:
+            return
+        self._settings.update(next_settings)
+        self._emit_settings()
+
+    def _emit_settings(self, immediate: bool = False) -> None:
+        self._sync_ui_labels()
+        self._preview.set_settings(self._settings)
+        if immediate:
+            self._emit_timer.stop()
+            self._emit_settings_now()
+            return
+        if not self._emit_timer.isActive():
+            delay = STYLE_DRAG_UPDATE_THROTTLE_MS if self._dragging_slider else STYLE_UPDATE_THROTTLE_MS
+            self._emit_timer.start(delay)
+
+    def _emit_settings_now(self) -> None:
+        self.settings_changed.emit(dict(self._settings))
+
+    def _begin_slider_drag(self) -> None:
+        self._dragging_slider = True
+
+    def _finish_slider_drag(self) -> None:
+        self._dragging_slider = False
+        self._emit_settings(immediate=True)
+
+    def _apply_gradient_preview(self, gradient: GradientValue) -> None:
+        self._set_gradient(gradient, immediate=True)
+
+    def _apply_gradient_saved(self, gradient: GradientValue) -> None:
+        self._set_gradient(gradient, immediate=True)
+
+    def _apply_gradient_canceled(self, gradient: GradientValue) -> None:
+        self._set_gradient(gradient, immediate=True)
+
+    def _set_gradient(self, gradient: GradientValue, immediate: bool) -> None:
+        self._gradient = gradient.copy()
+        self._settings["gradient"] = self._gradient.to_dict()
+        self._emit_settings(immediate=immediate)
+
+    def _sync_ui_labels(self) -> None:
+        self._opacity_value.setText(f"{int(self._settings['opacity'])}%")
+        self._gradient_button.set_gradient(self._gradient)
+
+    def sync_style(self, style: LayerStyle) -> None:
+        if self._gradient_dialog is not None and self._gradient_dialog.isVisible():
+            return
+        next_settings = self._normalized_settings(style)
+        if next_settings == self._settings:
+            return
+        self._updating = True
+        self._settings = next_settings
+        self._gradient = gradient_from_settings(self._settings)
+        self._opacity_slider.setValue(int(self._settings["opacity"]))
+        self._updating = False
+        self._sync_ui_labels()
+        self._preview.set_settings(self._settings)
+
+    def _normalized_settings(self, style: LayerStyle) -> dict[str, object]:
+        return {
+            "opacity": int(style.settings.get("opacity", 100)),
+            "gradient": GradientValue.from_dict(style.settings.get("gradient")).to_dict(),
+        }
+
+    def _clear_gradient_dialog(self) -> None:
+        self._gradient_dialog = None
+
+
+class GradientOverlayPreview(QWidget):
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("StrokePreview")
+        self._settings: dict[str, object] = {}
+        self._gradient_renderer = GradientRenderer()
+
+    def set_settings(self, settings: dict[str, object]) -> None:
+        self._settings = dict(settings)
+        self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt override.
+        del event
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.fillRect(self.rect(), QColor("#11161b"))
+
+        content = QRectF(24, 18, max(24, self.width() - 48), max(24, self.height() - 36))
+        path = QPainterPath()
+        path.addRoundedRect(content, 7, 7)
+
+        painter.save()
+        painter.setClipPath(path)
+        painter.fillRect(QRectF(content.left(), content.top(), content.width() / 2, content.height()), QColor("#f4f7f9"))
+        painter.fillRect(
+            QRectF(content.center().x(), content.top(), content.width() / 2, content.height()),
+            QColor("#111111"),
+        )
+        painter.setOpacity(max(0.0, min(1.0, float(self._settings.get("opacity", 100)) / 100.0)))
+        painter.fillRect(
+            content,
+            self._gradient_renderer.brush_for_rect(
+                GradientValue.from_dict(self._settings.get("gradient")),
+                content,
+            ),
+        )
         painter.restore()
 
         painter.setPen(QPen(QColor("#44505c"), 1.0))

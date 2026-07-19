@@ -610,16 +610,38 @@ QStackedWidget#LayerPropertiesStack {
     border-radius: 6px;
 }
 
-QWidget#StrokePreview {
+QWidget#StrokePreview,
+QWidget#GlowPreview,
+QWidget#GlowContourPreview {
     background: #11161b;
     border: 1px solid #2f3944;
     border-radius: 6px;
 }
 
 QPushButton#StrokeColorButton,
-QPushButton#StrokeGradientButton {
+QPushButton#StrokeGradientButton,
+QPushButton#GlowColorButton,
+QPushButton#GlowGradientButton {
     min-height: 30px;
     text-align: left;
+}
+
+QScrollArea#GlowControlsScroll,
+QWidget#GlowControls {
+    background: transparent;
+    border: none;
+}
+
+QFrame#GlowControlGroup {
+    background: #151b21;
+    border: 1px solid #29333d;
+    border-radius: 6px;
+}
+
+QLabel#GlowControlGroupTitle {
+    color: #cfd7df;
+    font-size: 11px;
+    font-weight: 600;
 }
 
 QLabel#LayerPropertiesSectionTitle {
@@ -939,7 +961,8 @@ QLineEdit[invalid="true"] {
     background: #21161b;
 }
 
-QSpinBox:disabled {
+QSpinBox:disabled,
+QDoubleSpinBox:disabled {
     background: #151a20;
     color: #65717d;
     border-color: #252d35;
@@ -962,14 +985,40 @@ QPushButton:pressed {
     border-color: #36c28f;
 }
 
-QPushButton#CharacterModifierButton {
-    padding: 5px 0;
-    min-width: 28px;
+QToolButton#CharacterModifierButton,
+QToolButton#ParagraphAlignmentButton,
+QToolButton#ParagraphOptionButton {
+    background: #20272e;
+    border: 1px solid #34404a;
+    border-radius: 5px;
+    padding: 2px;
 }
 
-QPushButton#CharacterModifierButton:checked {
+QToolButton#CharacterModifierButton:hover,
+QToolButton#ParagraphAlignmentButton:hover,
+QToolButton#ParagraphOptionButton:hover {
+    background: #2b343d;
+    border-color: #536170;
+}
+
+QToolButton#CharacterModifierButton:checked,
+QToolButton#ParagraphAlignmentButton:checked,
+QToolButton#ParagraphOptionButton:checked {
     background: #14382e;
     border-color: #36c28f;
+}
+
+QToolButton#TypographyFieldIcon {
+    background: transparent;
+    border: none;
+    padding: 2px;
+}
+
+QWidget#TypographyField QComboBox,
+QWidget#TypographyField QSpinBox,
+QWidget#TypographyField QDoubleSpinBox {
+    padding: 3px 5px;
+    min-height: 20px;
 }
 
 QDialog#WarpTextDialog {

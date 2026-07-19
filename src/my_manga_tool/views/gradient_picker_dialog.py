@@ -49,7 +49,13 @@ class GradientPickerDialog(QDialog):
     canceled = Signal(object)
     _active_dialog: "GradientPickerDialog | None" = None
 
-    def __init__(self, gradient: GradientValue, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        gradient: GradientValue,
+        parent: QWidget | None = None,
+        *,
+        spatial_controls: bool = True,
+    ) -> None:
         super().__init__(parent)
         self.setObjectName("GradientPickerDialog")
         self.setWindowFlags(Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint)
@@ -58,6 +64,7 @@ class GradientPickerDialog(QDialog):
         self.resize(680, 500)
 
         self._renderer = GradientRenderer()
+        self._spatial_controls = spatial_controls
         self._original = gradient.copy()
         self._draft = gradient.copy()
         self._history: list[GradientValue] = [self._draft.copy()]
@@ -74,7 +81,7 @@ class GradientPickerDialog(QDialog):
         self._preview_timer.setSingleShot(True)
         self._preview_timer.timeout.connect(self._emit_preview)
 
-        title = QLabel("Редактор градієнта", self)
+        title = QLabel("Редактор градієнта" if spatial_controls else "Редактор градієнта світіння", self)
         title.setObjectName("GradientPickerTitle")
         reset = QPushButton("Скинути", self)
         reset.setObjectName("GradientResetButton")
@@ -146,6 +153,12 @@ class GradientPickerDialog(QDialog):
         self._smooth = QCheckBox("Плавні переходи", self)
         self._smooth.stateChanged.connect(self._on_smooth_changed)
 
+        if not spatial_controls:
+            self._preview.hide()
+            self._type_combo.hide()
+            self._angle.hide()
+            self._angle_control.hide()
+
         self._position = QDoubleSpinBox(self)
         self._position.setRange(0.0, 100.0)
         self._position.setDecimals(1)
@@ -183,15 +196,20 @@ class GradientPickerDialog(QDialog):
         body_layout = QVBoxLayout(body)
         body_layout.setContentsMargins(14, 14, 14, 12)
         body_layout.setSpacing(12)
-        body_layout.addWidget(self._preview)
+        if spatial_controls:
+            body_layout.addWidget(self._preview)
         body_layout.addWidget(self._bar)
 
         top_controls = QHBoxLayout()
-        top_controls.addWidget(QLabel("Тип", body))
-        top_controls.addWidget(self._type_combo, 1)
-        top_controls.addWidget(self._angle_control)
-        top_controls.addWidget(QLabel("Кут", body))
-        top_controls.addWidget(self._angle)
+        if spatial_controls:
+            top_controls.addWidget(QLabel("Тип", body))
+            top_controls.addWidget(self._type_combo, 1)
+            top_controls.addWidget(self._angle_control)
+            top_controls.addWidget(QLabel("Кут", body))
+            top_controls.addWidget(self._angle)
+        else:
+            top_controls.addWidget(QLabel("Напрямок градієнта визначається інтенсивністю світіння", body))
+            top_controls.addStretch(1)
         top_controls.addWidget(self._reverse)
         body_layout.addLayout(top_controls)
 

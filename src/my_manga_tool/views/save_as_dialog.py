@@ -36,8 +36,13 @@ class SaveAsDialog(QDialog):
         default_name = document.path.stem if document.path is not None else "bez-nazvy"
 
         self._format = QComboBox(self)
-        self._format.addItems(["JPEG", "PNG", "PSD"])
-        self._format.setCurrentText("JPEG")
+        self._format.addItems(["JPEG", "PNG", "PSD", "PSB"])
+        source_format = document.format_name.upper()
+        if source_format in {"JPG", "JPEG"}:
+            source_format = "JPEG"
+        if source_format not in {"JPEG", "PNG", "PSD", "PSB"}:
+            source_format = "PSD" if document.has_multiple_layers() else "JPEG"
+        self._format.setCurrentText(source_format)
         self._format.currentTextChanged.connect(self._update_quality_state)
 
         self._name = QLineEdit(default_name, self)

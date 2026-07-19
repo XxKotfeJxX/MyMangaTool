@@ -2,15 +2,15 @@ from __future__ import annotations
 
 from PySide6.QtCore import QEvent, QSize, Qt, Signal
 from PySide6.QtWidgets import (
-    QCheckBox,
+    QButtonGroup,
     QComboBox,
-    QFormLayout,
+    QDoubleSpinBox,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QListWidgetItem,
     QMenu,
-    QPushButton,
-    QSpinBox,
+    QSizePolicy,
     QSplitter,
     QTabWidget,
     QToolButton,
@@ -21,9 +21,50 @@ from shiboken6 import isValid
 
 from ..models.document import DocumentModel
 from ..models.layer_style import STYLE_LABELS
-from .widgets.icon_factory import make_layer_action_icon
+from ..models.text import TextAlignment, TextGeometry, TextLayoutPreferences, TextStyle
+from .widgets.icon_factory import make_layer_action_icon, make_typography_icon
 from .widgets.layer_list import LayerListWidget, LayerTrashButton
 from .widgets.layer_row import LayerRow
+
+
+class _CompactDoubleSpinBox(QDoubleSpinBox):
+    def textFromValue(self, value: float) -> str:  # noqa: N802 - Qt override.
+        return f"{value:.2f}".rstrip("0").rstrip(".")
+
+
+class _ResponsiveFieldGrid(QWidget):
+    def __init__(
+        self,
+        cells: list[QWidget],
+        parent: QWidget,
+        breakpoint: int = 250,
+    ) -> None:
+        super().__init__(parent)
+        self._cells = cells
+        self._breakpoint = breakpoint
+        self._columns = 0
+        self._layout = QGridLayout(self)
+        self._layout.setContentsMargins(0, 0, 0, 0)
+        self._layout.setHorizontalSpacing(6)
+        self._layout.setVerticalSpacing(5)
+        self._reflow(2)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt override.
+        columns = 2 if event.size().width() >= self._breakpoint else 1
+        self._reflow(columns)
+        super().resizeEvent(event)
+
+    def _reflow(self, columns: int) -> None:
+        if columns == self._columns:
+            return
+        while self._layout.count():
+            self._layout.takeAt(0)
+        self._columns = columns
+        for index, cell in enumerate(self._cells):
+            self._layout.addWidget(cell, index // columns, index % columns)
+        for column in range(columns):
+            self._layout.setColumnStretch(column, 1)
+        self.updateGeometry()
 
 
 class WorkspacePanel(QFrame):
@@ -38,11 +79,13 @@ class WorkspacePanel(QFrame):
     layer_delete_dropped = Signal(str)
     layer_reorder_requested = Signal(str, int)
     new_layer_requested = Signal()
+    text_character_settings_changed = Signal(object)
+    text_paragraph_settings_changed = Signal(object)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("WorkspacePanel")
-        self.setMinimumWidth(270)
+        self.setMinimumWidth(286)
 
         self._document: DocumentModel | None = None
         self._layer_items: dict[str, QListWidgetItem] = {}
@@ -52,6 +95,7 @@ class WorkspacePanel(QFrame):
         self._new_layer_button: QToolButton | None = None
         self._trash_button: LayerTrashButton | None = None
         self._rebuilding_layers = False
+        self._syncing_text_controls = False
 
         self._layers = LayerListWidget(self)
         self._layers.setObjectName("LayerList")
@@ -69,12 +113,14 @@ class WorkspacePanel(QFrame):
         self._block_splitter.setObjectName("WorkspaceBlockSplitter")
         self._block_splitter.setChildrenCollapsible(False)
 
-        self._character_tab_index = self._type_tabs.addTab(self._build_character_tab(), "Символ")
-        self._paragraph_tab_index = self._type_tabs.addTab(self._build_paragraph_tab(), "Абзац")
+        self._character_tab = self._build_character_tab()
+        self._paragraph_tab = self._build_paragraph_tab()
+        self._character_tab_index = self._type_tabs.addTab(self._character_tab, "Символ")
+        self._paragraph_tab_index = self._type_tabs.addTab(self._paragraph_tab, "Абзац")
         self._layers_tab_index = self._layers_tabs.addTab(self._build_layers_tab(), "Шари")
 
         self._top_tabs.hide()
-        self._type_tabs.setMinimumHeight(130)
+        self._type_tabs.setMinimumHeight(350)
         self._type_tabs.setMaximumHeight(420)
         self._layers_tabs.setMinimumHeight(170)
         self._layers_tabs.setMaximumHeight(1200)
@@ -120,6 +166,8 @@ class WorkspacePanel(QFrame):
             if item is not None:
                 item.setSizeHint(row.sizeHint())
             self._sync_layer_action_states()
+            if self._document.selected_layer_id == layer_id:
+                self._sync_text_controls(layer)
 
     def remove_layer(self, layer_id: str) -> None:
         item = self._layer_items.pop(layer_id, None)
@@ -140,6 +188,8 @@ class WorkspacePanel(QFrame):
         self._layers.setCurrentItem(item)
         self._layers.blockSignals(False)
         self._sync_layer_action_states()
+        layer = self._document.layer_by_id(layer_id) if self._document is not None and layer_id else None
+        self._sync_text_controls(layer)
 
     def set_zoom(self, zoom: float) -> None:
         del zoom
@@ -305,79 +355,230 @@ class WorkspacePanel(QFrame):
 
     def _build_character_tab(self) -> QWidget:
         tab = QWidget(self)
-        layout = QFormLayout(tab)
-        layout.setContentsMargins(0, 12, 0, 0)
-        layout.setHorizontalSpacing(10)
-        layout.setVerticalSpacing(9)
+        layout = QVBoxLayout(tab)
+        layout.setContentsMargins(4, 8, 4, 6)
+        layout.setSpacing(6)
 
-        leading = QComboBox(tab)
-        leading.addItems(["Auto", "12", "18", "24", "36", "48", "72"])
-        kerning = QComboBox(tab)
-        kerning.addItems(["Metrics", "Optical", "0", "25", "50", "100"])
-        tracking = self._spin_box(-1000, 1000, 0, tab)
-        vertical_scale = self._spin_box(1, 400, 100, tab, "%")
-        horizontal_scale = self._spin_box(1, 400, 100, tab, "%")
-        baseline = self._spin_box(-500, 500, 0, tab, " px")
-        language = QComboBox(tab)
-        language.addItems(["Українська", "English", "日本語", "العربية"])
+        self._leading_control = QComboBox(tab)
+        self._leading_control.setObjectName("CharacterLeading")
+        self._leading_control.setEditable(True)
+        self._leading_control.addItems(["Auto", "12", "18", "24", "36", "48", "72"])
 
-        layout.addRow("Інтерліньяж", leading)
-        layout.addRow("Кернінг", kerning)
-        layout.addRow("Трекінг", tracking)
-        layout.addRow("Вертикальний масштаб", vertical_scale)
-        layout.addRow("Горизонтальний масштаб", horizontal_scale)
-        layout.addRow("Зміщення бази", baseline)
-        layout.addRow("Мова", language)
-        layout.addRow("Модифікатори", self._build_character_modifiers(tab))
+        self._kerning_control = QComboBox(tab)
+        self._kerning_control.setObjectName("CharacterKerning")
+        self._kerning_control.setEditable(True)
+        for label, data in (
+            ("Metrics", ("metrics", 0.0)),
+            ("Optical V2", ("optical", 0.0)),
+            ("0", ("numeric", 0.0)),
+            ("25", ("numeric", 25.0)),
+            ("50", ("numeric", 50.0)),
+            ("100", ("numeric", 100.0)),
+        ):
+            self._kerning_control.addItem(label, data)
+
+        self._tracking_control = self._spin_box(-1000, 1000, 0, tab)
+        self._tracking_control.setObjectName("CharacterTracking")
+        self._vertical_scale_control = self._spin_box(1, 400, 100, tab, "%")
+        self._vertical_scale_control.setObjectName("CharacterVerticalScale")
+        self._horizontal_scale_control = self._spin_box(1, 400, 100, tab, "%")
+        self._horizontal_scale_control.setObjectName("CharacterHorizontalScale")
+        self._baseline_control = self._spin_box(-500, 500, 0, tab, " px")
+        self._baseline_control.setObjectName("CharacterBaseline")
+        self._language_control = QComboBox(tab)
+        self._language_control.setObjectName("CharacterLanguage")
+        for label, language in (
+            ("Українська", "uk"),
+            ("English", "en"),
+            ("日本語", "ja"),
+            ("العربية", "ar"),
+        ):
+            self._language_control.addItem(label, language)
+
+        cells = [
+            self._typography_field("leading", "Інтерліньяж", self._leading_control, tab),
+            self._typography_field("kerning", "Кернінг", self._kerning_control, tab),
+            self._typography_field("tracking", "Трекінг", self._tracking_control, tab),
+            self._typography_field(
+                "vertical_scale", "Вертикальний масштаб", self._vertical_scale_control, tab
+            ),
+            self._typography_field(
+                "horizontal_scale", "Горизонтальний масштаб", self._horizontal_scale_control, tab
+            ),
+            self._typography_field("baseline", "Зміщення бази", self._baseline_control, tab),
+            self._typography_field("language", "Мова", self._language_control, tab),
+        ]
+        layout.addWidget(_ResponsiveFieldGrid(cells, tab))
+        layout.addWidget(self._build_character_modifiers(tab))
+        layout.addStretch(1)
+
+        self._leading_control.currentTextChanged.connect(self._emit_character_settings)
+        self._kerning_control.currentIndexChanged.connect(self._emit_character_settings)
+        self._tracking_control.valueChanged.connect(self._emit_character_settings)
+        self._vertical_scale_control.valueChanged.connect(self._emit_character_settings)
+        self._horizontal_scale_control.valueChanged.connect(self._emit_character_settings)
+        self._baseline_control.valueChanged.connect(self._emit_character_settings)
+        self._language_control.currentIndexChanged.connect(self._emit_character_settings)
         return tab
 
     def _build_paragraph_tab(self) -> QWidget:
         tab = QWidget(self)
-        layout = QFormLayout(tab)
-        layout.setContentsMargins(0, 12, 0, 0)
-        layout.setHorizontalSpacing(10)
-        layout.setVerticalSpacing(9)
+        layout = QVBoxLayout(tab)
+        layout.setContentsMargins(4, 8, 4, 6)
+        layout.setSpacing(6)
 
-        alignment = QComboBox(tab)
-        alignment.addItems(
-            [
-                "Ліворуч",
-                "Центр",
-                "Праворуч",
-                "По ширині, останній ліворуч",
-                "По ширині, останній центр",
-                "По ширині, останній праворуч",
-                "Повна виключка",
-            ]
-        )
-        indent_left = self._spin_box(-1000, 1000, 0, tab, " px")
-        indent_right = self._spin_box(-1000, 1000, 0, tab, " px")
-        first_line = self._spin_box(-1000, 1000, 0, tab, " px")
-        before = self._spin_box(0, 1000, 0, tab, " px")
-        after = self._spin_box(0, 1000, 0, tab, " px")
-        hyphenate = QCheckBox("Дозволити переноси", tab)
+        layout.addWidget(self._build_paragraph_alignment_buttons(tab))
+        self._indent_left_control = self._spin_box(-1000, 1000, 0, tab, " px")
+        self._indent_left_control.setObjectName("ParagraphIndentLeft")
+        self._indent_right_control = self._spin_box(-1000, 1000, 0, tab, " px")
+        self._indent_right_control.setObjectName("ParagraphIndentRight")
+        self._first_line_control = self._spin_box(-1000, 1000, 0, tab, " px")
+        self._first_line_control.setObjectName("ParagraphFirstLine")
+        self._space_before_control = self._spin_box(0, 1000, 0, tab, " px")
+        self._space_before_control.setObjectName("ParagraphSpaceBefore")
+        self._space_after_control = self._spin_box(0, 1000, 0, tab, " px")
+        self._space_after_control.setObjectName("ParagraphSpaceAfter")
 
-        layout.addRow("Виключка", alignment)
-        layout.addRow("Відступ ліворуч", indent_left)
-        layout.addRow("Відступ праворуч", indent_right)
-        layout.addRow("Перший рядок", first_line)
-        layout.addRow("Перед абзацом", before)
-        layout.addRow("Після абзацу", after)
-        layout.addRow("Переноси", hyphenate)
+        cells = [
+            self._typography_field(
+                "indent_left", "Відступ ліворуч", self._indent_left_control, tab
+            ),
+            self._typography_field(
+                "indent_right", "Відступ праворуч", self._indent_right_control, tab
+            ),
+            self._typography_field(
+                "first_line", "Відступ першого рядка", self._first_line_control, tab
+            ),
+            self._typography_field(
+                "space_before", "Інтервал перед абзацом", self._space_before_control, tab
+            ),
+            self._typography_field(
+                "space_after", "Інтервал після абзацу", self._space_after_control, tab
+            ),
+        ]
+        layout.addWidget(_ResponsiveFieldGrid(cells, tab))
+
+        self._hyphenation_button = QToolButton(tab)
+        self._hyphenation_button.setObjectName("ParagraphOptionButton")
+        self._hyphenation_button.setIcon(make_typography_icon("hyphenation"))
+        self._hyphenation_button.setIconSize(QSize(22, 22))
+        self._hyphenation_button.setFixedSize(32, 30)
+        self._hyphenation_button.setCheckable(True)
+        self._hyphenation_button.setToolTip("Дозволити переноси")
+        self._hyphenation_button.toggled.connect(self._emit_paragraph_settings)
+        layout.addWidget(self._hyphenation_button, 0, Qt.AlignmentFlag.AlignLeft)
+        layout.addStretch(1)
+
+        for control in (
+            self._indent_left_control,
+            self._indent_right_control,
+            self._first_line_control,
+            self._space_before_control,
+            self._space_after_control,
+        ):
+            control.valueChanged.connect(self._emit_paragraph_settings)
         return tab
 
     def _build_character_modifiers(self, parent: QWidget) -> QWidget:
         container = QWidget(parent)
-        layout = QHBoxLayout(container)
+        container.setObjectName("CharacterModifierGrid")
+        layout = QGridLayout(container)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(4)
-        for label in ("B", "I", "AA", "SC", "x²", "x₂", "U", "S"):
-            button = QPushButton(label, container)
+        layout.setHorizontalSpacing(4)
+        layout.setVerticalSpacing(4)
+        self._character_modifier_buttons: dict[str, QToolButton] = {}
+        specs = (
+            ("bold", "Напівжирний"),
+            ("italic", "Курсив"),
+            ("all_caps", "Усі великі"),
+            ("small_caps", "Капітель"),
+            ("superscript", "Надрядковий"),
+            ("subscript", "Підрядковий"),
+            ("underline", "Підкреслення"),
+            ("strikeout", "Закреслення"),
+        )
+        for index, (modifier, tooltip) in enumerate(specs):
+            button = QToolButton(container)
             button.setObjectName("CharacterModifierButton")
             button.setCheckable(True)
-            button.setFixedWidth(30)
-            layout.addWidget(button)
+            button.setIcon(make_typography_icon(modifier))
+            button.setIconSize(QSize(22, 22))
+            button.setFixedSize(32, 30)
+            button.setToolTip(tooltip)
+            button.toggled.connect(
+                lambda checked=False, key=modifier: self._on_character_modifier_toggled(
+                    key, checked
+                )
+            )
+            self._character_modifier_buttons[modifier] = button
+            layout.addWidget(button, index // 4, index % 4)
+        layout.setColumnStretch(4, 1)
         return container
+
+    def _build_paragraph_alignment_buttons(self, parent: QWidget) -> QWidget:
+        container = QWidget(parent)
+        container.setObjectName("ParagraphAlignmentGrid")
+        layout = QGridLayout(container)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
+        self._paragraph_alignment_group = QButtonGroup(container)
+        self._paragraph_alignment_group.setExclusive(True)
+        self._paragraph_alignment_buttons: dict[str, QToolButton] = {}
+        specs = (
+            ("left", "align_left", "Ліворуч"),
+            ("center", "align_center", "По центру"),
+            ("right", "align_right", "Праворуч"),
+            ("justify_left", "justify_left", "По ширині, останній ліворуч"),
+            ("justify_center", "justify_center", "По ширині, останній по центру"),
+            ("justify_right", "justify_right", "По ширині, останній праворуч"),
+            ("justify_all", "justify", "Повна виключка"),
+        )
+        for index, (mode, icon_id, tooltip) in enumerate(specs):
+            button = QToolButton(container)
+            button.setObjectName("ParagraphAlignmentButton")
+            button.setCheckable(True)
+            button.setIcon(make_typography_icon(icon_id))
+            button.setIconSize(QSize(22, 22))
+            button.setFixedSize(32, 30)
+            button.setToolTip(tooltip)
+            button.clicked.connect(self._emit_paragraph_settings)
+            self._paragraph_alignment_group.addButton(button)
+            self._paragraph_alignment_buttons[mode] = button
+            layout.addWidget(button, index // 4, index % 4)
+        self._paragraph_alignment_buttons["left"].setChecked(True)
+        layout.setColumnStretch(4, 1)
+        return container
+
+    def _typography_field(
+        self,
+        icon_id: str,
+        tooltip: str,
+        control: QWidget,
+        parent: QWidget,
+    ) -> QWidget:
+        cell = QWidget(parent)
+        cell.setObjectName("TypographyField")
+        layout = QHBoxLayout(cell)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(3)
+        icon = QToolButton(cell)
+        icon.setObjectName("TypographyFieldIcon")
+        icon.setAutoRaise(True)
+        icon.setIcon(make_typography_icon(icon_id))
+        icon.setIconSize(QSize(22, 22))
+        icon.setFixedSize(28, 30)
+        icon.setToolTip(tooltip)
+        icon.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        control.setMinimumWidth(76)
+        control.setMaximumWidth(108)
+        control.setFixedHeight(30)
+        control.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        control.setToolTip(tooltip)
+        layout.addWidget(icon)
+        layout.addWidget(control)
+        layout.addStretch(1)
+        cell.setMinimumWidth(122)
+        return cell
 
     def _spin_box(
         self,
@@ -386,12 +587,185 @@ class WorkspacePanel(QFrame):
         value: int,
         parent: QWidget,
         suffix: str = "",
-    ) -> QSpinBox:
-        spin = QSpinBox(parent)
+    ) -> QDoubleSpinBox:
+        spin = _CompactDoubleSpinBox(parent)
         spin.setRange(minimum, maximum)
         spin.setValue(value)
         spin.setSuffix(suffix)
+        spin.setDecimals(2)
+        spin.setSingleStep(1.0)
         return spin
+
+    def _on_character_modifier_toggled(self, modifier: str, checked: bool) -> None:
+        if checked and modifier in {"all_caps", "small_caps"}:
+            other = "small_caps" if modifier == "all_caps" else "all_caps"
+            self._character_modifier_buttons[other].setChecked(False)
+        if checked and modifier in {"superscript", "subscript"}:
+            other = "subscript" if modifier == "superscript" else "superscript"
+            self._character_modifier_buttons[other].setChecked(False)
+        self._emit_character_settings()
+
+    def _emit_character_settings(self, *_args) -> None:
+        if self._syncing_text_controls:
+            return
+        leading_text = self._leading_control.currentText().strip()
+        if leading_text.casefold() == "auto" or not leading_text:
+            leading: float | None = None
+        else:
+            try:
+                leading = max(1.0, float(leading_text.replace(",", ".")))
+            except ValueError:
+                return
+        kerning_data = self._kerning_control.currentData()
+        kerning_index = self._kerning_control.currentIndex()
+        is_custom_kerning = (
+            kerning_index < 0
+            or self._kerning_control.currentText()
+            != self._kerning_control.itemText(kerning_index)
+        )
+        if is_custom_kerning or not isinstance(kerning_data, (tuple, list)) or len(kerning_data) != 2:
+            kerning_text = self._kerning_control.currentText().strip()
+            try:
+                kerning_data = ("numeric", float(kerning_text.replace(",", ".")))
+            except ValueError:
+                return
+        capitalization = (
+            "all_caps"
+            if self._character_modifier_buttons["all_caps"].isChecked()
+            else "small_caps"
+            if self._character_modifier_buttons["small_caps"].isChecked()
+            else "normal"
+        )
+        script = (
+            "superscript"
+            if self._character_modifier_buttons["superscript"].isChecked()
+            else "subscript"
+            if self._character_modifier_buttons["subscript"].isChecked()
+            else "normal"
+        )
+        self.text_character_settings_changed.emit(
+            {
+                "leading": leading,
+                "kerning_mode": str(kerning_data[0]),
+                "kerning_value": float(kerning_data[1]),
+                "tracking": self._tracking_control.value(),
+                "vertical_scale": self._vertical_scale_control.value(),
+                "horizontal_scale": self._horizontal_scale_control.value(),
+                "baseline_shift": self._baseline_control.value(),
+                "language": str(self._language_control.currentData() or "uk"),
+                "bold": self._character_modifier_buttons["bold"].isChecked(),
+                "italic": self._character_modifier_buttons["italic"].isChecked(),
+                "underline": self._character_modifier_buttons["underline"].isChecked(),
+                "strikeout": self._character_modifier_buttons["strikeout"].isChecked(),
+                "capitalization": capitalization,
+                "script": script,
+            }
+        )
+
+    def _emit_paragraph_settings(self, *_args) -> None:
+        if self._syncing_text_controls:
+            return
+        mode = next(
+            (
+                name
+                for name, button in self._paragraph_alignment_buttons.items()
+                if button.isChecked()
+            ),
+            "left",
+        )
+        alignment = {
+            "left": TextAlignment.LEFT,
+            "center": TextAlignment.CENTER,
+            "right": TextAlignment.RIGHT,
+        }.get(mode, TextAlignment.JUSTIFY)
+        self.text_paragraph_settings_changed.emit(
+            {
+                "alignment": alignment,
+                "paragraph_mode": mode,
+                "indent_left": self._indent_left_control.value(),
+                "indent_right": self._indent_right_control.value(),
+                "first_line_indent": self._first_line_control.value(),
+                "space_before": self._space_before_control.value(),
+                "space_after": self._space_after_control.value(),
+                "hyphenation": self._hyphenation_button.isChecked(),
+            }
+        )
+
+    def _sync_text_controls(self, layer) -> None:
+        text = layer.text if layer is not None else None
+        enabled = text is not None
+        self._character_tab.setEnabled(enabled)
+        self._paragraph_tab.setEnabled(enabled)
+        if text is None:
+            return
+
+        style: TextStyle = text.style
+        geometry: TextGeometry = text.geometry
+        text_layout: TextLayoutPreferences = text.layout
+        self._syncing_text_controls = True
+        try:
+            self._leading_control.setCurrentText(
+                "Auto" if style.leading is None else self._format_number(style.leading)
+            )
+            kerning_index = 0
+            for index in range(self._kerning_control.count()):
+                data = self._kerning_control.itemData(index)
+                if not isinstance(data, (tuple, list)) or len(data) != 2:
+                    continue
+                if (
+                    str(data[0]) == text_layout.kerning_mode
+                    and abs(float(data[1]) - text_layout.kerning_value) < 0.01
+                ):
+                    kerning_index = index
+                    break
+            self._kerning_control.setCurrentIndex(kerning_index)
+            if kerning_index == 0 and (
+                text_layout.kerning_mode != "metrics"
+                or abs(text_layout.kerning_value) >= 0.01
+            ):
+                self._kerning_control.setCurrentText(
+                    self._format_number(text_layout.kerning_value)
+                )
+            self._tracking_control.setValue(style.tracking)
+            self._vertical_scale_control.setValue(style.vertical_scale)
+            self._horizontal_scale_control.setValue(style.horizontal_scale)
+            self._baseline_control.setValue(style.baseline_shift)
+            language_index = self._language_control.findData(text_layout.language)
+            if language_index < 0:
+                self._language_control.addItem(text_layout.language, text_layout.language)
+                language_index = self._language_control.count() - 1
+            self._language_control.setCurrentIndex(max(0, language_index))
+
+            modifier_states = {
+                "bold": style.bold,
+                "italic": style.italic,
+                "all_caps": style.capitalization == "all_caps",
+                "small_caps": style.capitalization == "small_caps",
+                "superscript": style.script == "superscript",
+                "subscript": style.script == "subscript",
+                "underline": style.underline,
+                "strikeout": style.strikeout,
+            }
+            for modifier, button in self._character_modifier_buttons.items():
+                button.setChecked(modifier_states[modifier])
+
+            mode = geometry.paragraph_mode
+            if mode not in self._paragraph_alignment_buttons:
+                mode = geometry.alignment.value
+            if mode not in self._paragraph_alignment_buttons:
+                mode = "justify_left" if geometry.alignment == TextAlignment.JUSTIFY else "left"
+            self._paragraph_alignment_buttons[mode].setChecked(True)
+            self._indent_left_control.setValue(geometry.indent_left)
+            self._indent_right_control.setValue(geometry.indent_right)
+            self._first_line_control.setValue(geometry.first_line_indent)
+            self._space_before_control.setValue(geometry.space_before)
+            self._space_after_control.setValue(geometry.space_after)
+            self._hyphenation_button.setChecked(text_layout.hyphenation)
+        finally:
+            self._syncing_text_controls = False
+
+    def _format_number(self, value: float) -> str:
+        return str(int(value)) if float(value).is_integer() else f"{value:.2f}".rstrip("0").rstrip(".")
 
     def _on_current_item_changed(
         self,

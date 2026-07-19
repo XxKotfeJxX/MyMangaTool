@@ -54,26 +54,40 @@ class TextContent:
 class TextStyle:
     font_family: str = "Segoe UI"
     font_path: Path | None = None
+    font_style: str | None = None
     font_size: float = 36.0
     color: QColor = field(default_factory=lambda: QColor("#111111"))
     tracking: float = 0.0
     leading: float | None = None
+    vertical_scale: float = 100.0
+    horizontal_scale: float = 100.0
+    baseline_shift: float = 0.0
     bold: bool = False
     italic: bool = False
     underline: bool = False
+    strikeout: bool = False
+    capitalization: str = "normal"
+    script: str = "normal"
     anti_alias: TextAntiAliasMode = TextAntiAliasMode.SMOOTH
 
     def copy(self) -> "TextStyle":
         return TextStyle(
             font_family=self.font_family,
             font_path=self.font_path,
+            font_style=self.font_style,
             font_size=self.font_size,
             color=QColor(self.color),
             tracking=self.tracking,
             leading=self.leading,
+            vertical_scale=self.vertical_scale,
+            horizontal_scale=self.horizontal_scale,
+            baseline_shift=self.baseline_shift,
             bold=self.bold,
             italic=self.italic,
             underline=self.underline,
+            strikeout=self.strikeout,
+            capitalization=self.capitalization,
+            script=self.script,
             anti_alias=self.anti_alias,
         )
 
@@ -84,6 +98,12 @@ class TextGeometry:
     alignment: TextAlignment = TextAlignment.LEFT
     direction: TextDirection = TextDirection.AUTO
     padding: float = 0.0
+    indent_left: float = 0.0
+    indent_right: float = 0.0
+    first_line_indent: float = 0.0
+    space_before: float = 0.0
+    space_after: float = 0.0
+    paragraph_mode: str = "left"
 
     def copy(self) -> "TextGeometry":
         return TextGeometry(
@@ -91,6 +111,12 @@ class TextGeometry:
             alignment=self.alignment,
             direction=self.direction,
             padding=self.padding,
+            indent_left=self.indent_left,
+            indent_right=self.indent_right,
+            first_line_indent=self.first_line_indent,
+            space_before=self.space_before,
+            space_after=self.space_after,
+            paragraph_mode=self.paragraph_mode,
         )
 
 
@@ -113,6 +139,8 @@ class TextLayoutPreferences:
     engine: TextLayoutEngineKind = TextLayoutEngineKind.WORLD_READY
     language: str = "uk"
     hyphenation: bool = False
+    kerning_mode: str = "metrics"
+    kerning_value: float = 0.0
     features: OpenTypeFeatures = field(default_factory=OpenTypeFeatures)
 
     def copy(self) -> "TextLayoutPreferences":
@@ -120,6 +148,8 @@ class TextLayoutPreferences:
             engine=self.engine,
             language=self.language,
             hyphenation=self.hyphenation,
+            kerning_mode=self.kerning_mode,
+            kerning_value=self.kerning_value,
             features=self.features.copy(),
         )
 

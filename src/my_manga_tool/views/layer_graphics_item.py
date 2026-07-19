@@ -3,16 +3,52 @@ from __future__ import annotations
 from math import cos, radians, sin
 
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt
-from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QTransform
 from PySide6.QtWidgets import QGraphicsItem, QStyleOptionGraphicsItem, QWidget
 
 from ..models.layer import LayerModel
 from ..services.document_renderer import DocumentRenderer, LayerRender
+from ..services.glow_renderer import composition_mode_for_blend
 from ..services.text_layer_vector_renderer import TextLayerVectorRenderer
 
 
 HANDLE_SIZE = 10.0
 ROTATE_DISTANCE = 34.0
+
+
+def _source_canvas_bounds(
+    layer: LayerModel,
+    canvas_rect: QRectF,
+    visual_bounds: QRectF,
+    render: LayerRender,
+) -> QRectF:
+    transform = layer.transform
+    width = max(0.01, abs(transform.width))
+    height = max(0.01, abs(transform.height))
+    source_width = max(1, render.source_width)
+    source_height = max(1, render.source_height)
+    local_center = QPointF(
+        transform.center_x - visual_bounds.left(),
+        transform.center_y - visual_bounds.top(),
+    )
+    x_sign = -1 if transform.width < 0 else 1
+    y_sign = -1 if transform.height < 0 else 1
+
+    source_to_item = QTransform()
+    source_to_item.translate(local_center.x(), local_center.y())
+    source_to_item.rotate(transform.rotation_degrees)
+    source_to_item.scale(x_sign, y_sign)
+    source_to_item.translate(-width / 2.0, -height / 2.0)
+    source_to_item.scale(width / source_width, height / source_height)
+    item_to_source, invertible = source_to_item.inverted()
+    if not invertible:
+        return QRectF(0, 0, source_width, source_height)
+
+    canvas_in_item = canvas_rect.translated(
+        -visual_bounds.left(),
+        -visual_bounds.top(),
+    )
+    return item_to_source.mapRect(canvas_in_item)
 
 
 class LayerGraphicsItem(QGraphicsItem):
@@ -25,6 +61,7 @@ class LayerGraphicsItem(QGraphicsItem):
         self._text_vector_renderer = TextLayerVectorRenderer()
         self._render: LayerRender | None = None
         self._visual_bounds_cache = QRectF()
+        self._interactive_transform = False
         self.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
         self.sync_from_model()
 
@@ -44,7 +81,33 @@ class LayerGraphicsItem(QGraphicsItem):
         self._visual_bounds_cache = self._renderer.layer_visual_bounds(self.layer, self._render)
         bounds = self._visual_bounds()
         self.setPos(bounds.topLeft())
-        self.setVisible(self.layer.visible)
+        self.setVisible(self.layer.effective_visible)
+        self.update()
+
+    def begin_interactive_transform(self) -> None:
+        if self._interactive_transform:
+            return
+        self._interactive_transform = True
+        self._text_vector_renderer.set_interactive_transform(True)
+        self.update()
+
+    def sync_transform_from_model(self) -> None:
+        """Apply geometry only while preserving the already-rendered pixels."""
+
+        self.prepareGeometryChange()
+        self._visual_bounds_cache = self._renderer.layer_visual_bounds(
+            self.layer,
+            self._render,
+        )
+        self.setPos(self._visual_bounds_cache.topLeft())
+        self.setVisible(self.layer.effective_visible)
+        self.update()
+
+    def end_interactive_transform(self) -> None:
+        if not self._interactive_transform:
+            return
+        self._interactive_transform = False
+        self._text_vector_renderer.set_interactive_transform(False)
         self.update()
 
     def set_canvas_rect(self, canvas_rect: QRectF) -> None:
@@ -86,11 +149,26 @@ class LayerGraphicsItem(QGraphicsItem):
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
             painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
             painter.setClipRect(self._canvas_rect.translated(-bounds.left(), -bounds.top()))
-            painter.setOpacity(max(0.0, min(1.0, self.layer.opacity)))
+            painter.setOpacity(
+                max(
+                    0.0,
+                    min(1.0, self.layer.opacity * self.layer.ancestor_opacity),
+                )
+            )
+            layer_composition = composition_mode_for_blend(self.layer.blend_mode)
+            painter.setCompositionMode(layer_composition)
             painter.translate(local_center)
             painter.rotate(transform.rotation_degrees)
             painter.scale(x_sign, y_sign)
-            painter.drawImage(self._renderer.layer_draw_rect(self.layer, render), render.image)
+            draw_rect = self._renderer.layer_draw_rect(self.layer, render)
+            if render.paint_passes:
+                for paint_pass in render.paint_passes:
+                    painter.setCompositionMode(paint_pass.composition_mode)
+                    painter.drawImage(draw_rect, paint_pass.image)
+                painter.setCompositionMode(layer_composition)
+                painter.drawImage(draw_rect, render.image)
+            else:
+                painter.drawImage(draw_rect, render.image)
             painter.restore()
 
         if self._selected:
@@ -130,7 +208,13 @@ class LayerGraphicsItem(QGraphicsItem):
 
         painter.save()
         painter.setClipRect(self._canvas_rect.translated(-bounds.left(), -bounds.top()))
-        painter.setOpacity(max(0.0, min(1.0, self.layer.opacity)))
+        painter.setOpacity(
+            max(
+                0.0,
+                min(1.0, self.layer.opacity * self.layer.ancestor_opacity),
+            )
+        )
+        painter.setCompositionMode(composition_mode_for_blend(self.layer.blend_mode))
         painter.translate(local_center)
         painter.rotate(transform.rotation_degrees)
         painter.scale(x_sign, y_sign)
@@ -141,8 +225,27 @@ class LayerGraphicsItem(QGraphicsItem):
             self.layer,
             QSize(source_width, source_height),
             effects_only=effects_only,
+            raster_clip_bounds=(
+                self._interactive_source_bounds(render)
+                if self._interactive_transform
+                else _source_canvas_bounds(
+                    self.layer,
+                    self._canvas_rect,
+                    bounds,
+                    render,
+                )
+            ),
         )
         painter.restore()
+
+    def _interactive_source_bounds(self, render: LayerRender) -> QRectF:
+        padding = max(0.0, float(render.padding)) + 4.0
+        return QRectF(
+            -padding,
+            -padding,
+            max(1, render.source_width) + padding * 2.0,
+            max(1, render.source_height) + padding * 2.0,
+        )
 
     def _visual_bounds(self) -> QRectF:
         if self._visual_bounds_cache.isNull():
@@ -160,7 +263,7 @@ class LayerGraphicsItem(QGraphicsItem):
         )
 
     def contains_element(self, scene_pos: QPointF) -> bool:
-        if not self.layer.visible:
+        if not self.layer.effective_visible:
             return False
         if not self._canvas_rect.contains(scene_pos):
             return False
@@ -195,7 +298,7 @@ class LayerGraphicsItem(QGraphicsItem):
         )
 
     def handle_at(self, scene_pos: QPointF) -> str | None:
-        if not self._selected or not self.layer.visible:
+        if not self._selected or not self.layer.effective_visible:
             return None
 
         local_pos = self.mapFromScene(scene_pos)
@@ -291,7 +394,11 @@ class LayerStyleEffectsItem(QGraphicsItem):
         has_visible_styles = layer.styles.visible and any(
             style.enabled and style.visible for style in layer.styles.styles
         )
-        self.setVisible(layer.visible and has_visible_styles and not self._render.image.isNull())
+        self.setVisible(
+            layer.effective_visible
+            and has_visible_styles
+            and not self._render.image.isNull()
+        )
         self.update()
 
     def set_canvas_rect(self, canvas_rect: QRectF) -> None:
@@ -373,5 +480,11 @@ class LayerStyleEffectsItem(QGraphicsItem):
             self.layer,
             QSize(source_width, source_height),
             effects_only=True,
+            raster_clip_bounds=_source_canvas_bounds(
+                self.layer,
+                self._canvas_rect,
+                bounds,
+                render,
+            ),
         )
         painter.restore()

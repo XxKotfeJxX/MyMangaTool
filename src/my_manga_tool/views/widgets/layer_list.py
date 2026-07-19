@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from PySide6.QtCore import QByteArray, QMimeData, Qt, Signal
+from PySide6.QtCore import QByteArray, QMimeData, QPoint, Qt, Signal
 from PySide6.QtGui import QColor, QDrag, QPainter, QPen
 from PySide6.QtWidgets import QListWidget, QToolButton, QWidget
 
@@ -19,6 +19,7 @@ class LayerListWidget(QListWidget):
         self.setDragDropMode(QListWidget.DragDropMode.DragDrop)
         self.setDefaultDropAction(Qt.DropAction.MoveAction)
         self._drop_row_index: int | None = None
+        self._drag_press_position: QPoint | None = None
 
     def startDrag(self, supported_actions: Qt.DropAction) -> None:  # noqa: N802 - Qt override.
         item = self.currentItem()
@@ -39,12 +40,39 @@ class LayerListWidget(QListWidget):
         if row is not None:
             pixmap = row.drag_pixmap() if hasattr(row, "drag_pixmap") else row.grab()
             drag.setPixmap(pixmap)
-            drag.setHotSpot(pixmap.rect().center())
+            drag.setHotSpot(self._drag_hot_spot(row, pixmap))
 
         del supported_actions
         self._drop_row_index = None
         drag.exec(Qt.DropAction.MoveAction)
+        self._drag_press_position = None
         self._clear_drop_indicator()
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802 - Qt override.
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_press_position = event.position().toPoint()
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802 - Qt override.
+        super().mouseReleaseEvent(event)
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_press_position = None
+
+    def _drag_hot_spot(self, row: QWidget, pixmap) -> QPoint:
+        logical_size = pixmap.deviceIndependentSize()
+        fallback = QPoint(
+            round(logical_size.width() / 2.0),
+            round(logical_size.height() / 2.0),
+        )
+        position = (
+            row.mapFrom(self.viewport(), self._drag_press_position)
+            if self._drag_press_position is not None
+            else fallback
+        )
+        return QPoint(
+            max(0, min(position.x(), max(0, int(logical_size.width()) - 1))),
+            max(0, min(position.y(), max(0, int(logical_size.height()) - 1))),
+        )
 
     def dragEnterEvent(self, event) -> None:  # noqa: N802 - Qt override.
         if event.mimeData().hasFormat(LAYER_MIME_TYPE):

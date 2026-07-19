@@ -9,6 +9,7 @@ from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QRadialGradien
 from ..config.brushes import brush_preset_by_id
 from ..models.brush import BrushPreset, BrushSettings
 from ..models.document import DocumentModel
+from ..models.glow import default_glow_settings
 from ..models.gradient import GradientValue
 from ..models.layer import LayerModel, LayerTransform
 from ..models.layer_style import LayerStyle, LayerStyleKind, STYLE_LABELS
@@ -97,8 +98,9 @@ class DocumentEditService:
 
         layer.text.style = style.copy()
         layer.text.layout = layout.copy()
-        layer.text.geometry.alignment = geometry.alignment
-        layer.text.geometry.direction = geometry.direction
+        box = QRectF(layer.text.geometry.box)
+        layer.text.geometry = geometry.copy()
+        layer.text.geometry.box = box
         layer.text.invalidate_cache()
         self._text_engine.ensure_layer_cache(layer)
         return layer
@@ -345,7 +347,7 @@ class DocumentEditService:
         if kind == LayerStyleKind.GRADIENT_OVERLAY:
             return {"opacity": 100, "gradient": GradientValue.default().to_dict(), "blend_mode": "normal"}
         if kind in {LayerStyleKind.INNER_GLOW, LayerStyleKind.OUTER_GLOW}:
-            return {"opacity": 75, "color": "#36c28f", "size": 12, "blend_mode": "screen"}
+            return default_glow_settings(kind)
         if kind == LayerStyleKind.DROP_SHADOW:
             return {"opacity": 75, "color": "#000000", "distance": 12, "size": 12, "angle": 135}
         return {"opacity": 100}
