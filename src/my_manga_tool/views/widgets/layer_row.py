@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from PySide6.QtCore import QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPixmap
+from PySide6.QtCore import QPoint, QRectF, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QToolButton, QVBoxLayout, QWidget
 
 from ...models.layer import LayerModel
@@ -105,30 +105,35 @@ class LayerRow(QWidget):
         return self._style_signature != self._make_style_signature(layer)
 
     def drag_pixmap(self) -> QPixmap:
-        width = max(220, self.width())
-        height = min(max(self.sizeHint().height(), self.BASE_HEIGHT), 96)
-        pixmap = QPixmap(width, height)
+        self.ensurePolished()
+        if self.layout() is not None:
+            self.layout().activate()
+
+        dpr = max(1.0, self.devicePixelRatioF())
+        row_pixmap = QPixmap(
+            QSize(
+                max(1, round(self.width() * dpr)),
+                max(1, round(self.height() * dpr)),
+            )
+        )
+        row_pixmap.setDevicePixelRatio(dpr)
+        row_pixmap.fill(Qt.GlobalColor.transparent)
+        row_painter = QPainter(row_pixmap)
+        self.render(row_painter, QPoint())
+        row_painter.end()
+
+        pixmap = QPixmap(row_pixmap.size())
+        pixmap.setDevicePixelRatio(row_pixmap.devicePixelRatio())
         pixmap.fill(Qt.GlobalColor.transparent)
 
+        logical_size = pixmap.deviceIndependentSize()
+        logical_rect = QRectF(0.0, 0.0, logical_size.width(), logical_size.height())
         painter = QPainter(pixmap)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        rect = QRectF(1, 1, width - 2, height - 2)
+        painter.drawPixmap(0, 0, row_pixmap)
         painter.setPen(QPen(QColor("#36c28f"), 1.4))
-        painter.setBrush(QColor(24, 35, 31, 184))
-        painter.drawRoundedRect(rect, 4, 4)
-
-        painter.setPen(QColor(220, 227, 234, 210))
-        painter.setFont(QFont("Segoe UI", 9, QFont.Weight.DemiBold))
-        painter.drawText(QRectF(38, 7, width - 78, 18), Qt.AlignmentFlag.AlignLeft, self._layer.name)
-        painter.setPen(QColor(135, 147, 160, 205))
-        painter.setFont(QFont("Segoe UI", 8))
-        painter.drawText(QRectF(width - 50, 7, 42, 18), Qt.AlignmentFlag.AlignRight, f"{round(self._layer.opacity * 100)}%")
-
-        painter.setPen(QColor(174, 184, 196, 210))
-        painter.drawEllipse(QRectF(13, 13, 11, 7))
-        if self._active_styles(self._layer) and height > self.BASE_HEIGHT:
-            painter.setPen(QColor(159, 170, 182, 205))
-            painter.drawText(QRectF(42, 35, width - 50, 18), Qt.AlignmentFlag.AlignLeft, "Стилі шару")
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRoundedRect(logical_rect.adjusted(1.0, 1.0, -2.0, -2.0), 4.0, 4.0)
         painter.end()
         return pixmap
 

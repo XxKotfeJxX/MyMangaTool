@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QEvent, Qt
-from PySide6.QtGui import QAction, QKeySequence
+from PySide6.QtGui import QAction, QColor, QKeySequence
 from PySide6.QtWidgets import (
     QCheckBox,
     QColorDialog,
@@ -200,6 +200,7 @@ class MainWindow(QMainWindow):
         self._tool_panel.swap_colors_requested.connect(self._controller.swap_colors)
         self._canvas.zoom_changed.connect(self._on_zoom_changed)
         self._canvas.layer_selected.connect(self._controller.select_layer)
+        self._canvas.layer_delete_requested.connect(self._confirm_delete_layer)
         self._canvas.layer_transform_changed.connect(self._controller.update_layer_transform)
         self._canvas.area_selection_changed.connect(self._controller.set_area_selection)
         self._canvas.color_pick_requested.connect(self._controller.pick_primary_color)
@@ -208,7 +209,7 @@ class MainWindow(QMainWindow):
         self._canvas.patch_requested.connect(self._controller.apply_patch)
         self._canvas.stamp_requested.connect(self._controller.clone_stamp_at)
         self._workspace.layer_selected.connect(self._controller.select_layer)
-        self._workspace.layer_visibility_toggled.connect(self._controller.toggle_layer_visibility)
+        self._workspace.layer_visibility_toggled.connect(self._toggle_layer_visibility)
         self._workspace.layer_styles_visibility_toggled.connect(self._toggle_layer_styles_visibility)
         self._workspace.layer_style_visibility_toggled.connect(self._toggle_layer_style_visibility)
         self._workspace.layer_properties_requested.connect(self._open_layer_properties_dialog)
@@ -220,6 +221,12 @@ class MainWindow(QMainWindow):
         self._workspace.layer_delete_dropped.connect(self._controller.delete_layer)
         self._workspace.layer_reorder_requested.connect(self._controller.reorder_layer)
         self._workspace.new_layer_requested.connect(self._controller.create_empty_layer)
+        self._workspace.text_character_settings_changed.connect(
+            self._canvas.set_text_character_settings
+        )
+        self._workspace.text_paragraph_settings_changed.connect(
+            self._canvas.set_text_paragraph_settings
+        )
 
         self._controller.document_loaded.connect(self._on_document_loaded)
         self._controller.document_closed.connect(self._on_document_closed)
@@ -253,6 +260,7 @@ class MainWindow(QMainWindow):
         self._canvas.brush_preset_selected.connect(self._controller.select_brush_preset)
         self._text_options.orientation_toggled.connect(self._canvas.toggle_text_orientation)
         self._text_options.font_family_changed.connect(self._canvas.set_text_font_family)
+        self._text_options.font_style_changed.connect(self._canvas.set_text_font_style)
         self._text_options.font_size_changed.connect(self._canvas.set_text_font_size)
         self._text_options.anti_alias_changed.connect(self._canvas.set_text_anti_alias)
         self._text_options.alignment_changed.connect(self._canvas.set_text_alignment)
@@ -452,6 +460,13 @@ class MainWindow(QMainWindow):
         if layer is not None:
             self._controller.set_layer_styles_visible(layer_id, not layer.styles.visible)
 
+    def _toggle_layer_visibility(self, layer_id: str) -> None:
+        # The text editor is a temporary overlay while its source item is
+        # hidden.  Commit it first so an eye-toggle cannot leave that overlay
+        # visible over a layer which is already hidden in the model.
+        self._canvas.commit_text_edit_for_layer(layer_id)
+        self._controller.toggle_layer_visibility(layer_id)
+
     def _toggle_layer_style_visibility(self, layer_id: str, style_id: str) -> None:
         document = self._controller.document
         layer = document.layer_by_id(layer_id) if document is not None else None
@@ -491,11 +506,41 @@ class MainWindow(QMainWindow):
             self._controller.delete_layer(layer_id)
 
     def _open_text_color_dialog(self) -> None:
-        color = QColorDialog.getColor(self._controller.primary_color, self, "Обрати колір тексту")
+        document = self._controller.document
+        layer_id = document.selected_layer_id if document is not None else None
+        layer = document.layer_by_id(layer_id) if document is not None and layer_id else None
+        color_overlays = (
+            [
+                style
+                for style in layer.styles.styles
+                if (
+                    layer.styles.visible
+                    and style.kind == LayerStyleKind.COLOR_OVERLAY
+                    and style.enabled
+                    and style.visible
+                )
+            ]
+            if layer is not None and layer.text is not None
+            else []
+        )
+        initial = self._text_options.color()
+        if color_overlays:
+            candidate = QColor(str(color_overlays[-1].settings.get("color", "")))
+            if candidate.isValid():
+                initial = candidate
+
+        color = QColorDialog.getColor(initial, self, "Обрати колір тексту")
         if not color.isValid():
             return
         self._text_options.set_color(color)
         self._canvas.set_text_color(color)
+        # A visible Color Overlay replaces the character fill. Keep it in
+        # sync so the text color button always changes the visible text.
+        if layer_id is not None:
+            for style in color_overlays:
+                settings = dict(style.settings)
+                settings["color"] = color.name()
+                self._controller.update_layer_style_settings(layer_id, style.id, settings)
 
     def _open_warp_dialog(self) -> None:
         dialog = QDialog(self)
@@ -603,6 +648,14 @@ class MainWindow(QMainWindow):
             dialog.raise_()
 
     def keyPressEvent(self, event) -> None:  # noqa: N802 - Qt override.
+        if event.key() == Qt.Key.Key_Delete and not self._text_editing:
+            document = self._controller.document
+            layer_id = document.selected_layer_id if document is not None else None
+            if layer_id is not None:
+                self._confirm_delete_layer(layer_id)
+                event.accept()
+                return
+
         if event.key() == Qt.Key.Key_Escape:
             if self._text_editing:
                 self._canvas.cancel_text_edit()

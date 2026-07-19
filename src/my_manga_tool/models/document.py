@@ -1,9 +1,10 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from .layer import LayerModel
+from .psd import PsdDocumentMetadata, PsdGroup
 from .selection import SelectionModel
 
 
@@ -17,6 +18,8 @@ class DocumentModel:
     color_mode: str = "RGBA"
     selected_layer_id: str | None = None
     selection: SelectionModel | None = None
+    psd_groups: list[PsdGroup] = field(default_factory=list)
+    psd: PsdDocumentMetadata | None = None
 
     @property
     def title(self) -> str:

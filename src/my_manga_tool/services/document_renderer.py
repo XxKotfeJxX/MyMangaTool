@@ -1,21 +1,30 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from math import ceil, cos, radians, sin
 
-from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, Qt
-from PySide6.QtGui import QBitmap, QColor, QImage, QPainter, QRegion
+from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt
+from PySide6.QtGui import QBitmap, QColor, QImage, QPainter, QPainterPath, QPainterPathStroker, QRegion
 
 from ..models.document import DocumentModel
 from ..models.gradient import gradient_from_settings
+from ..models.glow import glow_padding
 from ..models.layer import LayerModel
 from ..models.layer_style import LayerStyle, LayerStyleKind
+from .glow_renderer import GlowRenderer, composition_mode_for_blend
 from .gradient_renderer import GradientRenderer
+from .text_layer_vector_renderer import TextLayerVectorRenderer
 from .text_engine import TextEngine
 
 
 EXACT_STROKE_RADIUS = 16
+
+
+@dataclass(frozen=True)
+class LayerPaintPass:
+    image: QImage
+    composition_mode: QPainter.CompositionMode
 
 
 @dataclass(frozen=True)
@@ -24,12 +33,34 @@ class LayerRender:
     padding: int
     source_width: int
     source_height: int
+    paint_passes: tuple[LayerPaintPass, ...] = ()
+
+    def flattened_image(self) -> QImage:
+        if not self.paint_passes:
+            return self.image
+
+        flattened = QImage(
+            self.image.size(),
+            QImage.Format.Format_ARGB32_Premultiplied,
+        )
+        flattened.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(flattened)
+        for paint_pass in self.paint_passes:
+            # A standalone thumbnail has no document backdrop. SourceOver
+            # preserves the visible effect while live painting uses each
+            # pass's real blend mode against the canvas.
+            painter.drawImage(0, 0, paint_pass.image)
+        painter.drawImage(0, 0, self.image)
+        painter.end()
+        return flattened
 
 
 class DocumentRenderer:
     def __init__(self) -> None:
         self._text_engine = TextEngine()
         self._gradient_renderer = GradientRenderer()
+        self._glow_renderer = GlowRenderer()
+        self._text_vector_renderer = TextLayerVectorRenderer()
 
     def render_composite(self, document: DocumentModel) -> QImage:
         image = QImage(
@@ -41,11 +72,102 @@ class DocumentRenderer:
 
         painter = QPainter(image)
         self._configure_painter(painter)
-        for layer in reversed(document.layers):
-            if layer.visible:
-                self.paint_layer(painter, layer)
+        clipping_base = QImage()
+        clipping_scope: tuple[str, ...] = ()
+        clipping_base_active = False
+        clipping_base_visible = False
+        # Keep hidden layers in the sequence.  Visibility is part of clipping
+        # stack semantics: a visible clipped layer must not become an ordinary
+        # painted layer merely because its base is hidden.
+        ordered_layers = list(reversed(document.layers))
+        for index, layer in enumerate(ordered_layers):
+            scope = tuple(group.id for group in layer.group_path)
+            if (
+                layer.clipping
+                and clipping_base_active
+                and scope == clipping_scope
+            ):
+                if not clipping_base_visible or not layer.effective_visible:
+                    continue
+                clipped_canvas = self._layer_canvas_for_clipping(document, layer)
+                mask_painter = QPainter(clipped_canvas)
+                mask_painter.setCompositionMode(
+                    QPainter.CompositionMode.CompositionMode_DestinationIn
+                )
+                mask_painter.drawImage(0, 0, clipping_base)
+                mask_painter.end()
+                painter.save()
+                painter.setCompositionMode(composition_mode_for_blend(layer.blend_mode))
+                painter.drawImage(0, 0, clipped_canvas)
+                painter.restore()
+            else:
+                if layer.effective_visible:
+                    self.paint_layer(
+                        painter,
+                        layer,
+                        opacity_multiplier=layer.ancestor_opacity,
+                    )
+                next_layer = (
+                    ordered_layers[index + 1]
+                    if index + 1 < len(ordered_layers)
+                    else None
+                )
+                next_scope = (
+                    tuple(group.id for group in next_layer.group_path)
+                    if next_layer is not None
+                    else ()
+                )
+                if (
+                    next_layer is not None
+                    and next_layer.clipping
+                    and next_scope == scope
+                ):
+                    clipping_base_active = True
+                    clipping_base_visible = layer.effective_visible
+                    clipping_base = (
+                        self._layer_canvas_for_clipping(
+                            document,
+                            layer,
+                            include_styles=False,
+                        )
+                        if clipping_base_visible
+                        else QImage()
+                    )
+                    clipping_scope = scope
+                else:
+                    clipping_base = QImage()
+                    clipping_scope = ()
+                    clipping_base_active = False
+                    clipping_base_visible = False
         painter.end()
         return image
+
+    def _layer_canvas_for_clipping(
+        self,
+        document: DocumentModel,
+        layer: LayerModel,
+        *,
+        include_styles: bool = True,
+    ) -> QImage:
+        canvas = QImage(
+            document.canvas_width,
+            document.canvas_height,
+            QImage.Format.Format_ARGB32_Premultiplied,
+        )
+        canvas.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(canvas)
+        self._configure_painter(painter)
+        # Blend modes require an existing backdrop. Render the isolated source
+        # normally, then apply its real mode when it is composited above.
+        isolated = replace(layer, blend_mode="normal")
+        self.paint_layer(
+            painter,
+            isolated,
+            include_styles=include_styles,
+            opacity_multiplier=layer.ancestor_opacity,
+        )
+        painter.end()
+        return canvas
 
     def render_layer_canvas(self, document: DocumentModel, layer: LayerModel) -> QImage:
         image = QImage(
@@ -67,18 +189,25 @@ class DocumentRenderer:
             return LayerRender(image, 0, 0, 0)
 
         if not include_styles:
-            return LayerRender(image, 0, image.width(), image.height())
+            return LayerRender(
+                self._image_with_opacity(image, layer.fill_opacity),
+                0,
+                image.width(),
+                image.height(),
+            )
 
         padding = self._style_padding(layer)
+        styled_image, paint_passes = self._styled_layer_render(layer, image, padding)
         return LayerRender(
-            self._styled_layer_image(layer, image, padding),
+            styled_image,
             padding,
             image.width(),
             image.height(),
+            paint_passes,
         )
 
     def layer_display_image(self, layer: LayerModel) -> QImage:
-        return self.layer_render(layer).image
+        return self.layer_render(layer).flattened_image()
 
     def layer_style_effects_render(self, layer: LayerModel) -> LayerRender:
         image = self._clipped_layer_image(layer, self._layer_image(layer))
@@ -97,6 +226,9 @@ class DocumentRenderer:
             image.width(),
             image.height(),
         )
+
+    def style_padding(self, layer: LayerModel) -> int:
+        return self._style_padding(layer)
 
     def layer_draw_rect(self, layer: LayerModel, render: LayerRender | None = None) -> QRectF:
         render = render or self.layer_render(layer)
@@ -156,7 +288,22 @@ class DocumentRenderer:
             local_rect = self.layer_draw_rect(layer, render)
         return self._transformed_local_rect_bounds(layer, local_rect)
 
-    def paint_layer(self, painter: QPainter, layer: LayerModel, include_styles: bool = True) -> None:
+    def paint_layer(
+        self,
+        painter: QPainter,
+        layer: LayerModel,
+        include_styles: bool = True,
+        opacity_multiplier: float = 1.0,
+    ) -> None:
+        if layer.kind == "text" and layer.text is not None and layer.clip_path is None:
+            self._paint_text_layer_vector(
+                painter,
+                layer,
+                include_styles,
+                opacity_multiplier,
+            )
+            return
+
         render = self.layer_render(layer, include_styles)
         if render.image.isNull():
             return
@@ -166,11 +313,55 @@ class DocumentRenderer:
         y_sign = -1 if transform.height < 0 else 1
 
         painter.save()
-        painter.setOpacity(max(0.0, min(1.0, layer.opacity)))
+        painter.setOpacity(
+            max(0.0, min(1.0, layer.opacity * opacity_multiplier))
+        )
+        layer_composition = composition_mode_for_blend(layer.blend_mode)
+        painter.setCompositionMode(layer_composition)
         painter.translate(transform.center_x, transform.center_y)
         painter.rotate(transform.rotation_degrees)
         painter.scale(x_sign, y_sign)
-        painter.drawImage(self.layer_draw_rect(layer, render), render.image)
+        draw_rect = self.layer_draw_rect(layer, render)
+        if render.paint_passes:
+            for paint_pass in render.paint_passes:
+                painter.setCompositionMode(paint_pass.composition_mode)
+                painter.drawImage(draw_rect, paint_pass.image)
+            painter.setCompositionMode(layer_composition)
+            painter.drawImage(draw_rect, render.image)
+        else:
+            painter.drawImage(draw_rect, render.image)
+        painter.restore()
+
+    def _paint_text_layer_vector(
+        self,
+        painter: QPainter,
+        layer: LayerModel,
+        include_styles: bool,
+        opacity_multiplier: float = 1.0,
+    ) -> None:
+        transform = layer.transform
+        width = max(0.01, abs(transform.width))
+        height = max(0.01, abs(transform.height))
+        source_size = QSize(max(1, round(width)), max(1, round(height)))
+        x_sign = -1 if transform.width < 0 else 1
+        y_sign = -1 if transform.height < 0 else 1
+
+        painter.save()
+        painter.setOpacity(
+            max(0.0, min(1.0, layer.opacity * opacity_multiplier))
+        )
+        painter.setCompositionMode(composition_mode_for_blend(layer.blend_mode))
+        painter.translate(transform.center_x, transform.center_y)
+        painter.rotate(transform.rotation_degrees)
+        painter.scale(x_sign, y_sign)
+        painter.translate(-width / 2, -height / 2)
+        painter.scale(width / source_size.width(), height / source_size.height())
+        self._text_vector_renderer.paint_layer(
+            painter,
+            layer,
+            source_size,
+            include_styles=include_styles,
+        )
         painter.restore()
 
     def _configure_painter(self, painter: QPainter) -> None:
@@ -183,14 +374,30 @@ class DocumentRenderer:
         return layer.image
 
     def _clipped_layer_image(self, layer: LayerModel, image: QImage) -> QImage:
-        if image.isNull() or layer.clip_path is None or layer.clip_path.isEmpty():
+        if image.isNull():
             return image
 
         clipped = image.copy()
-        painter = QPainter(clipped)
-        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
-        painter.fillPath(layer.clip_path, QColor(0, 0, 0, 255))
-        painter.end()
+        if layer.clip_path is not None and not layer.clip_path.isEmpty():
+            painter = QPainter(clipped)
+            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
+            painter.fillPath(layer.clip_path, QColor(0, 0, 0, 255))
+            painter.end()
+
+        mask = layer.mask
+        if mask is not None and not mask.disabled:
+            mask_image = mask.preview_image()
+            if not mask_image.isNull():
+                if mask_image.size() != clipped.size():
+                    mask_image = mask_image.scaled(
+                        clipped.size(),
+                        Qt.AspectRatioMode.IgnoreAspectRatio,
+                        Qt.TransformationMode.SmoothTransformation,
+                    )
+                painter = QPainter(clipped)
+                painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
+                painter.drawImage(0, 0, mask_image)
+                painter.end()
         return clipped
 
     def _source_focus_rect(self, layer: LayerModel, render: LayerRender) -> QRectF | None:
@@ -215,20 +422,69 @@ class DocumentRenderer:
             source_rect.height() * y_scale,
         )
 
-    def _styled_layer_image(self, layer: LayerModel, image: QImage, padding: int) -> QImage:
+    def _styled_layer_render(
+        self,
+        layer: LayerModel,
+        image: QImage,
+        padding: int,
+    ) -> tuple[QImage, tuple[LayerPaintPass, ...]]:
         if not layer.styles.visible or not layer.styles.has_styles:
-            return image
+            return self._image_with_opacity(image, layer.fill_opacity), ()
 
-        base = self._expanded_image(image, padding)
-        result = base.copy()
-        self._paint_style_effects(result, base, layer, blend_with_base=True)
+        effect_base = self._expanded_image(image, padding)
+        foreground = self._expanded_image(
+            self._image_with_opacity(image, layer.fill_opacity),
+            padding,
+        )
+        self._paint_style_effects(
+            foreground,
+            effect_base,
+            layer,
+            padding,
+            blend_with_base=True,
+            include_outer_glow=False,
+        )
+
+        external_passes: list[LayerPaintPass] = []
+        for style in reversed(self._visible_enabled_styles(layer)):
+            if style.kind != LayerStyleKind.OUTER_GLOW:
+                continue
+            effect = self._style_effect_image(effect_base, style, layer, padding)
+            if effect is None or effect.isNull():
+                continue
+            external_passes.append(
+                LayerPaintPass(
+                    effect,
+                    composition_mode_for_blend(
+                        str(style.settings.get("blend_mode", "normal"))
+                    ),
+                )
+            )
+
+        if not external_passes:
+            return foreground, ()
+
+        # Keep only the live passes. A flattened duplicate is created lazily
+        # by LayerRender.flattened_image() for thumbnails/drag ghosts.
+        return foreground, tuple(external_passes)
+
+    def _image_with_opacity(self, image: QImage, opacity: float) -> QImage:
+        normalized = max(0.0, min(1.0, float(opacity)))
+        if normalized >= 0.999999:
+            return image.copy()
+        result = QImage(image.size(), QImage.Format.Format_ARGB32_Premultiplied)
+        result.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(result)
+        painter.setOpacity(normalized)
+        painter.drawImage(0, 0, image)
+        painter.end()
         return result
 
     def _style_effects_image(self, layer: LayerModel, image: QImage, padding: int) -> QImage:
         base = self._expanded_image(image, padding)
         effects = QImage(base.size(), QImage.Format.Format_ARGB32_Premultiplied)
         effects.fill(Qt.GlobalColor.transparent)
-        self._paint_style_effects(effects, base, layer, blend_with_base=False)
+        self._paint_style_effects(effects, base, layer, padding, blend_with_base=False)
         return effects
 
     def _paint_style_effects(
@@ -236,7 +492,9 @@ class DocumentRenderer:
         target: QImage,
         base: QImage,
         layer: LayerModel,
+        padding: int,
         blend_with_base: bool,
+        include_outer_glow: bool = True,
     ) -> None:
         styles = self._visible_enabled_styles(layer)
         if not styles:
@@ -245,15 +503,32 @@ class DocumentRenderer:
         painter = QPainter(target)
         self._configure_painter(painter)
         for style in reversed(styles):
+            if style.kind == LayerStyleKind.OUTER_GLOW and not include_outer_glow:
+                continue
             if style.kind in (LayerStyleKind.COLOR_OVERLAY, LayerStyleKind.GRADIENT_OVERLAY):
                 if blend_with_base:
                     self._paint_overlay_style_effect(painter, base, style)
                 else:
                     self._paint_overlay_effect_image(painter, base, style)
                 continue
-            effect = self._style_effect_image(base, style)
+            effect = self._style_effect_image(base, style, layer, padding)
             if effect is not None and not effect.isNull():
+                painter.save()
+                if style.kind == LayerStyleKind.OUTER_GLOW and blend_with_base:
+                    # Outer Glow is part of the backdrop for this layer. Using
+                    # DestinationOver preserves semitransparent source pixels
+                    # and keeps the glow out of the opaque content.
+                    painter.setCompositionMode(
+                        QPainter.CompositionMode.CompositionMode_DestinationOver
+                    )
+                elif style.kind in (LayerStyleKind.INNER_GLOW, LayerStyleKind.OUTER_GLOW):
+                    painter.setCompositionMode(
+                        composition_mode_for_blend(
+                            str(style.settings.get("blend_mode", "normal"))
+                        )
+                    )
                 painter.drawImage(0, 0, effect)
+                painter.restore()
         painter.end()
 
     def _paint_overlay_style_effect(self, painter: QPainter, base: QImage, style: LayerStyle) -> None:
@@ -286,14 +561,37 @@ class DocumentRenderer:
         painter.drawImage(0, 0, effect)
         painter.restore()
 
-    def _style_effect_image(self, base: QImage, style: LayerStyle) -> QImage | None:
+    def _style_effect_image(
+        self,
+        base: QImage,
+        style: LayerStyle,
+        layer: LayerModel,
+        padding: int,
+    ) -> QImage | None:
         if style.kind == LayerStyleKind.COLOR_OVERLAY:
             return self._overlay_fill_effect_image(base, style)
         if style.kind == LayerStyleKind.GRADIENT_OVERLAY:
             return self._overlay_fill_effect_image(base, style)
         if style.kind == LayerStyleKind.STROKE:
+            if layer.kind == "text" and layer.text is not None and layer.clip_path is None:
+                return self._text_stroke_effect_image(layer, base, style, padding)
             return self._stroke_effect_image(base, style)
+        if style.kind in (LayerStyleKind.INNER_GLOW, LayerStyleKind.OUTER_GLOW):
+            return self._glow_effect_image(base, style, layer)
         return None
+
+    def _glow_effect_image(
+        self,
+        base: QImage,
+        style: LayerStyle,
+        layer: LayerModel,
+    ) -> QImage:
+        source_mask = self._alpha_mask_image(base)
+        return self._glow_renderer.render(
+            source_mask,
+            style,
+            seed=f"{layer.id}:{style.id}",
+        )
 
     def _visible_enabled_styles(self, layer: LayerModel) -> list[LayerStyle]:
         if not layer.styles.visible:
@@ -321,7 +619,17 @@ class DocumentRenderer:
 
         padding = 0
         for style in layer.styles.styles:
-            if style.kind != LayerStyleKind.STROKE or not style.enabled or not style.visible:
+            if not style.enabled or not style.visible:
+                continue
+            if style.kind == LayerStyleKind.OUTER_GLOW:
+                try:
+                    opacity = float(style.settings.get("opacity", 75))
+                except (TypeError, ValueError):
+                    opacity = 75.0
+                if opacity > 0:
+                    padding = max(padding, ceil(glow_padding(style.settings)))
+                continue
+            if style.kind != LayerStyleKind.STROKE:
                 continue
             size = max(0, min(500, int(style.settings.get("size", 3))))
             opacity = max(0.0, min(1.0, float(style.settings.get("opacity", 100)) / 100.0))
@@ -423,6 +731,74 @@ class DocumentRenderer:
         painter.drawImage(0, 0, stroke)
         painter.end()
         return result
+
+    def _text_stroke_effect_image(
+        self,
+        layer: LayerModel,
+        image: QImage,
+        style: LayerStyle,
+        padding: int,
+    ) -> QImage:
+        size = max(0, min(500, int(style.settings.get("size", 3))))
+        opacity = max(0.0, min(1.0, float(style.settings.get("opacity", 100)) / 100.0))
+        if size <= 0 or opacity <= 0 or layer.text is None:
+            effect = QImage(image.size(), QImage.Format.Format_ARGB32_Premultiplied)
+            effect.fill(Qt.GlobalColor.transparent)
+            return effect
+
+        source_size = QSize(
+            max(1, image.width() - padding * 2),
+            max(1, image.height() - padding * 2),
+        )
+        text_path = self._text_engine.render_path(layer.text, source_size)
+        if text_path.isEmpty():
+            effect = QImage(image.size(), QImage.Format.Format_ARGB32_Premultiplied)
+            effect.fill(Qt.GlobalColor.transparent)
+            return effect
+        text_path.translate(padding, padding)
+
+        position = str(style.settings.get("position", "outside"))
+        stroke_path = self._text_stroke_outline_path(text_path, size, position)
+        if stroke_path.isEmpty():
+            effect = QImage(image.size(), QImage.Format.Format_ARGB32_Premultiplied)
+            effect.fill(Qt.GlobalColor.transparent)
+            return effect
+
+        mask = QImage(image.size(), QImage.Format.Format_ARGB32_Premultiplied)
+        mask.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(mask)
+        self._configure_painter(painter)
+        painter.fillPath(stroke_path, QColor("#ffffff"))
+        if position == "outside":
+            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationOut)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+            painter.fillPath(text_path, QColor("#ffffff"))
+        elif position == "inside":
+            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
+            painter.fillPath(text_path, QColor("#ffffff"))
+        painter.end()
+
+        style_bounds = stroke_path.boundingRect().intersected(QRectF(image.rect())).adjusted(-0.5, -0.5, 0.5, 0.5)
+        stroke = self._filled_alpha_mask(mask, style, style_bounds)
+        result = QImage(image.size(), QImage.Format.Format_ARGB32_Premultiplied)
+        result.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(result)
+        painter.setOpacity(opacity)
+        painter.drawImage(0, 0, stroke)
+        painter.end()
+        return result
+
+    def _text_stroke_outline_path(self, text_path: QPainterPath, size: int, position: str) -> QPainterPath:
+        stroker = QPainterPathStroker()
+        stroker.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        stroker.setCapStyle(Qt.PenCapStyle.RoundCap)
+
+        if position == "center":
+            stroker.setWidth(float(size))
+            return stroker.createStroke(text_path)
+
+        stroker.setWidth(float(size * 2))
+        return stroker.createStroke(text_path)
 
     def _alpha_mask_image(self, image: QImage) -> QImage:
         mask = QImage(image.size(), QImage.Format.Format_ARGB32_Premultiplied)

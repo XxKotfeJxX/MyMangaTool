@@ -115,6 +115,114 @@ def make_visibility_icon(visible: bool) -> QIcon:
     return QIcon(pixmap)
 
 
+def make_typography_icon(icon_id: str) -> QIcon:
+    """Compact Photoshop-like glyphs for Character and Paragraph panels."""
+
+    pixmap = QPixmap(24, 24)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    color = QColor("#dce3ea")
+    accent = QColor("#36c28f")
+    painter.setPen(_tool_pen(color, 1.45))
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+
+    if icon_id in {"bold", "italic", "all_caps", "small_caps", "superscript", "subscript"}:
+        labels = {
+            "bold": "B",
+            "italic": "I",
+            "all_caps": "TT",
+            "small_caps": "Tt",
+            "superscript": "x²",
+            "subscript": "x₂",
+        }
+        font = QFont("Segoe UI", 10)
+        font.setBold(icon_id == "bold")
+        font.setItalic(icon_id == "italic")
+        painter.setFont(font)
+        painter.setPen(color)
+        painter.drawText(QRectF(1, 1, 22, 22), Qt.AlignmentFlag.AlignCenter, labels[icon_id])
+    elif icon_id in {"underline", "strikeout"}:
+        font = QFont("Segoe UI", 11, QFont.Weight.DemiBold)
+        painter.setFont(font)
+        painter.setPen(color)
+        painter.drawText(QRectF(3, 0, 18, 20), Qt.AlignmentFlag.AlignCenter, "T")
+        y = 20 if icon_id == "underline" else 12
+        painter.setPen(_tool_pen(accent, 1.6))
+        painter.drawLine(QPointF(5, y), QPointF(19, y))
+    elif icon_id in {"align_left", "align_center", "align_right", "justify"}:
+        widths = (17, 12, 17, 14)
+        for index, width in enumerate(widths):
+            y = 5 + index * 4.5
+            if icon_id == "align_center":
+                x = 12 - width / 2
+            elif icon_id == "align_right":
+                x = 20 - width
+            else:
+                x = 4
+            painter.drawLine(QPointF(x, y), QPointF(x + width, y))
+    elif icon_id.startswith("justify_"):
+        for index, width in enumerate((17, 17, 17, 11)):
+            y = 5 + index * 4.5
+            if index == 3 and icon_id == "justify_center":
+                x = 12 - width / 2
+            elif index == 3 and icon_id == "justify_right":
+                x = 20 - width
+            else:
+                x = 4
+            painter.drawLine(QPointF(x, y), QPointF(x + width, y))
+    elif icon_id in {"leading", "vertical_scale", "space_before", "space_after"}:
+        painter.setFont(QFont("Segoe UI", 9, QFont.Weight.DemiBold))
+        painter.drawText(QRectF(2, 3, 12, 17), Qt.AlignmentFlag.AlignCenter, "A")
+        painter.setPen(_tool_pen(accent, 1.35))
+        painter.drawLine(QPointF(19, 5), QPointF(19, 19))
+        painter.drawLine(QPointF(16.5, 7.5), QPointF(19, 5))
+        painter.drawLine(QPointF(21.5, 7.5), QPointF(19, 5))
+        painter.drawLine(QPointF(16.5, 16.5), QPointF(19, 19))
+        painter.drawLine(QPointF(21.5, 16.5), QPointF(19, 19))
+    elif icon_id in {"kerning", "tracking", "horizontal_scale"}:
+        painter.setFont(QFont("Segoe UI", 8, QFont.Weight.DemiBold))
+        painter.setPen(color)
+        painter.drawText(QRectF(1, 3, 22, 14), Qt.AlignmentFlag.AlignCenter, "AV")
+        painter.setPen(_tool_pen(accent, 1.25))
+        painter.drawLine(QPointF(5, 19), QPointF(19, 19))
+        painter.drawLine(QPointF(5, 19), QPointF(8, 16.5))
+        painter.drawLine(QPointF(19, 19), QPointF(16, 16.5))
+    elif icon_id == "baseline":
+        painter.setFont(QFont("Segoe UI", 10, QFont.Weight.DemiBold))
+        painter.setPen(color)
+        painter.drawText(QRectF(2, 1, 13, 18), Qt.AlignmentFlag.AlignCenter, "T")
+        painter.drawLine(QPointF(3, 18), QPointF(21, 18))
+        painter.setPen(_tool_pen(accent, 1.3))
+        painter.drawLine(QPointF(19, 6), QPointF(19, 15))
+        painter.drawLine(QPointF(16.5, 8.5), QPointF(19, 6))
+    elif icon_id == "language":
+        painter.drawEllipse(QPointF(12, 12), 8, 8)
+        painter.drawEllipse(QPointF(12, 12), 3.5, 8)
+        painter.drawLine(QPointF(4, 12), QPointF(20, 12))
+    elif icon_id in {"indent_left", "indent_right", "first_line"}:
+        for index in range(4):
+            y = 5 + index * 4.5
+            start = 7 if (icon_id == "first_line" and index == 0) else 4
+            painter.drawLine(QPointF(start, y), QPointF(20, y))
+        painter.setPen(_tool_pen(accent, 1.25))
+        if icon_id == "indent_right":
+            painter.drawLine(QPointF(20, 12), QPointF(15, 12))
+        else:
+            painter.drawLine(QPointF(4, 12), QPointF(9, 12))
+    elif icon_id == "hyphenation":
+        painter.setFont(QFont("Segoe UI", 9, QFont.Weight.DemiBold))
+        painter.setPen(color)
+        painter.drawText(QRectF(1, 1, 22, 22), Qt.AlignmentFlag.AlignCenter, "a-b")
+    else:
+        painter.setFont(QFont("Segoe UI", 9, QFont.Weight.DemiBold))
+        painter.setPen(color)
+        painter.drawText(QRectF(1, 1, 22, 22), Qt.AlignmentFlag.AlignCenter, "T")
+
+    painter.end()
+    return QIcon(pixmap)
+
+
 def _tool_pen(color: QColor, width: float = 1.9) -> QPen:
     pen = QPen(color, width)
     pen.setCapStyle(Qt.PenCapStyle.RoundCap)

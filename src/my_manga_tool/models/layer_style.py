@@ -33,6 +33,10 @@ class LayerStyle:
     enabled: bool = False
     visible: bool = True
     settings: dict[str, object] = field(default_factory=dict)
+    psd_descriptor: object | None = field(default=None, repr=False, compare=False)
+    psd_root_key: bytes | None = field(default=None, repr=False, compare=False)
+    psd_original_settings: dict[str, object] = field(default_factory=dict, repr=False, compare=False)
+    psd_original_enabled: bool | None = field(default=None, repr=False, compare=False)
     id: str = field(default_factory=lambda: uuid4().hex)
 
     @property
@@ -44,6 +48,9 @@ class LayerStyle:
 class LayerStyleCollection:
     visible: bool = True
     styles: list[LayerStyle] = field(default_factory=list)
+    scale_percent: float = 100.0
+    psd_descriptor: object | None = field(default=None, repr=False, compare=False)
+    psd_tag: bytes | None = field(default=None, repr=False, compare=False)
 
     @property
     def has_styles(self) -> bool:

@@ -126,6 +126,8 @@ class GradientMidpoint:
 class GradientValue:
     gradient_type: GradientType = GradientType.LINEAR
     angle: float = 90.0
+    center_x: float = 50.0
+    center_y: float = 50.0
     color_stops: list[GradientColorStop] = field(default_factory=list)
     opacity_stops: list[GradientOpacityStop] = field(default_factory=list)
     color_midpoints: list[GradientMidpoint] = field(default_factory=list)
@@ -145,6 +147,8 @@ class GradientValue:
         return GradientValue(
             gradient_type=self.gradient_type,
             angle=self.angle,
+            center_x=self.center_x,
+            center_y=self.center_y,
             color_stops=[stop.copy() for stop in self.color_stops],
             opacity_stops=[stop.copy() for stop in self.opacity_stops],
             color_midpoints=[midpoint.copy() for midpoint in self.color_midpoints],
@@ -161,8 +165,10 @@ class GradientValue:
             "type": self.gradient_type.value,
             "angle": float(self.angle) % 360,
             "reverse": bool(self.reverse),
-            "center_x": 50.0,
-            "center_y": 50.0,
+            # Photoshop permits gradient offsets beyond the layer bounds, so
+            # unlike stop positions these coordinates must not be clamped.
+            "center_x": float(self.center_x),
+            "center_y": float(self.center_y),
             "color_stops": [stop.to_dict() for stop in self.color_stops],
             "opacity_stops": [stop.to_dict() for stop in self.opacity_stops],
             "color_midpoints": [midpoint.to_dict() for midpoint in self.color_midpoints],
@@ -209,6 +215,14 @@ class GradientValue:
             angle = float(payload.get("angle", 90))
         except (TypeError, ValueError):
             angle = 90
+        try:
+            center_x = float(payload.get("center_x", 50))
+        except (TypeError, ValueError):
+            center_x = 50
+        try:
+            center_y = float(payload.get("center_y", 50))
+        except (TypeError, ValueError):
+            center_y = 50
         color_stops = [
             stop
             for stop in (GradientColorStop.from_dict(item) for item in payload.get("color_stops", []))
@@ -237,6 +251,8 @@ class GradientValue:
         return cls(
             gradient_type=gradient_type,
             angle=angle,
+            center_x=center_x,
+            center_y=center_y,
             color_stops=color_stops,
             opacity_stops=opacity_stops,
             color_midpoints=color_midpoints,

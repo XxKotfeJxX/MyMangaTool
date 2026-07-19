@@ -25,6 +25,7 @@ from ..models.text import (
     TextLayoutPreferences,
     TextStyle,
 )
+from ..utils.text_font import font_style_traits
 
 
 TEXT_TOOL_IDS = {
@@ -86,6 +87,7 @@ class ScrubbyLabel(QLabel):
 class TextOptionsBar(QFrame):
     orientation_toggled = Signal()
     font_family_changed = Signal(str)
+    font_style_changed = Signal(str, bool, bool)
     font_size_changed = Signal(float)
     anti_alias_changed = Signal(object)
     alignment_changed = Signal(object)
@@ -129,6 +131,7 @@ class TextOptionsBar(QFrame):
         self._font_style.setObjectName("TextFontStyle")
         self._font_style.setMinimumWidth(94)
         self._refresh_font_styles(self._font_family.currentText())
+        self._font_style.currentTextChanged.connect(self._on_font_style_changed)
 
         self._size_label = ScrubbyLabel("T", self)
         self._size_label.setToolTip("Потягни вліво/вправо, щоб змінити розмір")
@@ -225,10 +228,19 @@ class TextOptionsBar(QFrame):
         self._orientation_button.setChecked(tool_id in {"text_vertical", "text_mask_vertical"})
 
     def text_style(self) -> TextStyle:
+        font_style = self._font_style.currentText().strip()
+        bold, italic = font_style_traits(
+            self._font_family.currentText(),
+            font_style,
+            self._font_size_value,
+        )
         return TextStyle(
             font_family=self._font_family.currentText() or "Segoe UI",
+            font_style=font_style or None,
             font_size=self._font_size_value,
             color=QColor(self._color),
+            bold=bold,
+            italic=italic,
             anti_alias=self._anti_alias.currentData(),
         )
 
@@ -247,6 +259,9 @@ class TextOptionsBar(QFrame):
             return
         self._color = QColor(color)
         self._sync_color_button()
+
+    def color(self) -> QColor:
+        return QColor(self._color)
 
     def set_text_state(
         self,
@@ -271,7 +286,7 @@ class TextOptionsBar(QFrame):
         self._font_family.blockSignals(False)
         self._font_size.blockSignals(False)
         self._anti_alias.blockSignals(False)
-        self._refresh_font_styles(style.font_family)
+        self._refresh_font_styles(style.font_family, self._font_style_for_text_style(style))
         self._sync_color_button()
         self.set_font_sample_text("")
 
@@ -302,8 +317,8 @@ class TextOptionsBar(QFrame):
             if self._is_font_preview_safe(family):
                 self._font_family.setItemData(index, QFont(family), Qt.ItemDataRole.FontRole)
 
-    def _refresh_font_styles(self, family: str) -> None:
-        current = self._font_style.currentText()
+    def _refresh_font_styles(self, family: str, preferred: str | None = None) -> None:
+        current = preferred or self._font_style.currentText()
         self._font_style.blockSignals(True)
         self._font_style.clear()
         styles = QFontDatabase.styles(family) if family else []
@@ -316,6 +331,42 @@ class TextOptionsBar(QFrame):
     def _on_font_family_changed(self, family: str) -> None:
         self._refresh_font_styles(family)
         self.font_family_changed.emit(family)
+        self._on_font_style_changed(self._font_style.currentText())
+
+    def _on_font_style_changed(self, style_name: str) -> None:
+        bold, italic = font_style_traits(
+            self._font_family.currentText(),
+            style_name,
+            self._font_size_value,
+        )
+        self.font_style_changed.emit(style_name, bold, italic)
+
+    def _font_style_for_text_style(self, style: TextStyle) -> str | None:
+        if style.font_style:
+            return style.font_style
+
+        candidates = QFontDatabase.styles(style.font_family)
+        canonical_names: tuple[str, ...]
+        if style.bold and style.italic:
+            canonical_names = ("Bold Italic", "Bold Oblique")
+        elif style.italic:
+            canonical_names = ("Italic", "Oblique")
+        elif style.bold:
+            canonical_names = ("Bold",)
+        else:
+            canonical_names = ("Regular", "Normal", "Book", "Roman")
+
+        by_name = {candidate.casefold(): candidate for candidate in candidates}
+        for canonical in canonical_names:
+            match = by_name.get(canonical.casefold())
+            if match is not None:
+                return match
+
+        for candidate in candidates:
+            bold, italic = font_style_traits(style.font_family, candidate, style.font_size)
+            if bold == style.bold and italic == style.italic:
+                return candidate
+        return None
 
     def _scrub_font_size(self, delta: float) -> None:
         self._set_font_size_value(self._font_size_value + delta)

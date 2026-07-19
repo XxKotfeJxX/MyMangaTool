@@ -8,6 +8,7 @@ from PySide6.QtCore import QPointF, QRectF
 from PySide6.QtGui import QImage, QPainterPath
 
 from .layer_style import LayerStyleCollection
+from .psd import PsdGroup, PsdLayerMask, PsdLayerMetadata
 from .text import TextLayerData
 
 
@@ -47,6 +48,12 @@ class LayerModel:
     text: TextLayerData | None = None
     styles: LayerStyleCollection = field(default_factory=LayerStyleCollection)
     clip_path: QPainterPath | None = None
+    blend_mode: str = "normal"
+    fill_opacity: float = 1.0
+    clipping: bool = False
+    mask: PsdLayerMask | None = None
+    group_path: tuple[PsdGroup, ...] = field(default_factory=tuple)
+    psd: PsdLayerMetadata = field(default_factory=PsdLayerMetadata)
     id: str = field(default_factory=lambda: uuid4().hex)
 
     @classmethod
@@ -61,6 +68,12 @@ class LayerModel:
         kind: str = "pixel",
         depth: int = 0,
         clip_path: QPainterPath | None = None,
+        blend_mode: str = "normal",
+        fill_opacity: float = 1.0,
+        clipping: bool = False,
+        mask: PsdLayerMask | None = None,
+        group_path: tuple[PsdGroup, ...] = (),
+        psd: PsdLayerMetadata | None = None,
     ) -> "LayerModel":
         return cls(
             name=name,
@@ -76,6 +89,12 @@ class LayerModel:
             kind=kind,
             depth=depth,
             clip_path=QPainterPath(clip_path) if clip_path is not None else None,
+            blend_mode=blend_mode,
+            fill_opacity=fill_opacity,
+            clipping=clipping,
+            mask=mask,
+            group_path=tuple(group_path),
+            psd=psd or PsdLayerMetadata(),
         )
 
     @property
@@ -86,6 +105,17 @@ class LayerModel:
         min_y = min(point.y() for point in corners)
         max_y = max(point.y() for point in corners)
         return QRectF(QPointF(min_x, min_y), QPointF(max_x, max_y)).normalized()
+
+    @property
+    def effective_visible(self) -> bool:
+        return self.visible and all(group.visible for group in self.group_path)
+
+    @property
+    def ancestor_opacity(self) -> float:
+        opacity = 1.0
+        for group in self.group_path:
+            opacity *= max(0.0, min(1.0, float(group.opacity)))
+        return opacity
 
     def transformed_corners(self) -> tuple[QPointF, QPointF, QPointF, QPointF]:
         half_width = self.transform.width / 2

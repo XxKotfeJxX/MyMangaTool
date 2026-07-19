@@ -4,7 +4,19 @@ from dataclasses import dataclass
 from math import atan2, cos, degrees, radians, sin
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QBrush, QColor, QFont, QPainter, QPainterPath, QPen, QPixmap, QTextCursor, QTextDocument
+from PySide6.QtGui import (
+    QBrush,
+    QColor,
+    QFont,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+    QTextBlockFormat,
+    QTextCursor,
+    QTextDocument,
+    QTextOption,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
@@ -26,11 +38,15 @@ from ..models.selection import SelectionModel
 from ..models.text import (
     TextAlignment,
     TextAntiAliasMode,
+    TextContent,
     TextDirection,
     TextGeometry,
+    TextLayerData,
     TextLayoutPreferences,
     TextStyle,
 )
+from ..services.text_engine import TextEngine
+from ..utils.text_font import text_style_font
 from .layer_graphics_item import LayerGraphicsItem, LayerStyleEffectsItem
 from .selection_graphics_item import SelectionGraphicsItem
 from .text_editor_item import TextEditorItem
@@ -70,6 +86,7 @@ class _Interaction:
     stamp_offset: QPointF | None = None
     keep_selection: bool = True
     text_rect: QRectF | None = None
+    current_transform: LayerTransform | None = None
 
 
 @dataclass
@@ -86,6 +103,7 @@ class _TextEditSession:
 class CanvasView(QGraphicsView):
     zoom_changed = Signal(float)
     layer_selected = Signal(object)
+    layer_delete_requested = Signal(str)
     layer_transform_changed = Signal(str, object)
     area_selection_changed = Signal(object)
     color_pick_requested = Signal(int, int)
@@ -112,11 +130,14 @@ class CanvasView(QGraphicsView):
         self.setRenderHints(
             QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform
         )
-        self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
+        # Zoom anchoring is handled explicitly in zoom_by() from the event's
+        # viewport position.  AnchorUnderMouse uses the global cursor and can
+        # fight that correction on the first wheel step after fitInView().
+        self.setTransformationAnchor(QGraphicsView.ViewportAnchor.NoAnchor)
         self.setResizeAnchor(QGraphicsView.ViewportAnchor.AnchorViewCenter)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-        self.setViewportUpdateMode(QGraphicsView.ViewportUpdateMode.FullViewportUpdate)
+        self.setViewportUpdateMode(QGraphicsView.ViewportUpdateMode.MinimalViewportUpdate)
         self.setBackgroundBrush(QColor("#0d0f12"))
         self.setMouseTracking(True)
         self.viewport().setMouseTracking(True)
@@ -150,9 +171,11 @@ class CanvasView(QGraphicsView):
         self._brush_presets: tuple[BrushPreset, ...] = ()
         self._recent_brushes: tuple[BrushPreset, ...] = ()
         self._text_style = TextStyle(color=QColor("#111111"))
+        self._text_geometry = TextGeometry(QRectF())
         self._text_alignment = TextAlignment.LEFT
         self._text_direction = TextDirection.AUTO
         self._text_layout = TextLayoutPreferences()
+        self._text_engine = TextEngine()
         self._active_tool_id = "hand"
         self._last_scene_pos = QPointF(0, 0)
         self._fit_after_resize = False
@@ -230,6 +253,8 @@ class CanvasView(QGraphicsView):
         self.fit_to_view()
 
     def set_active_tool(self, tool_id: str) -> None:
+        if self._interaction is not None:
+            self._finish_interactive_transform(self._interaction, commit=True)
         if self._text_editor_item is not None and tool_id not in TEXT_TOOL_IDS:
             self.commit_text_edit()
         self._active_tool_id = tool_id
@@ -276,7 +301,6 @@ class CanvasView(QGraphicsView):
             not self._text_commit_in_progress
             and not self._text_layer_create_in_progress
             and self._active_tool_id in TEXT_TOOL_IDS
-            and layer_id is not None
             and layer_id != current_edit_layer_id
         )
         target_layer = (
@@ -295,9 +319,18 @@ class CanvasView(QGraphicsView):
             should_switch_text_edit
             and target_layer is not None
             and target_layer.text is not None
+            and target_layer.effective_visible
             and self._text_editor_item is None
         ):
             self._start_text_edit_for_layer(target_layer)
+
+    def commit_text_edit_for_layer(self, layer_id: str) -> None:
+        if (
+            self._text_editor_item is not None
+            and self._text_edit_session is not None
+            and self._text_edit_session.layer_id == layer_id
+        ):
+            self.commit_text_edit()
 
     def set_area_selection(self, selection: SelectionModel | None) -> None:
         self._set_area_selection_local(selection.copy() if selection else None)
@@ -323,6 +356,16 @@ class CanvasView(QGraphicsView):
         if not family:
             return
         self._text_style.font_family = family
+        # A path imported from a PSD/sidecar otherwise takes precedence in the
+        # renderer and makes a newly selected family appear to be ignored.
+        self._text_style.font_path = None
+        self._sync_text_editor_style()
+        self._emit_selected_text_style()
+
+    def set_text_font_style(self, style_name: str, bold: bool, italic: bool) -> None:
+        self._text_style.font_style = style_name.strip() or None
+        self._text_style.bold = bold
+        self._text_style.italic = italic
         self._sync_text_editor_style()
         self._emit_selected_text_style()
 
@@ -338,6 +381,8 @@ class CanvasView(QGraphicsView):
 
     def set_text_alignment(self, alignment: TextAlignment) -> None:
         self._text_alignment = alignment
+        self._text_geometry.alignment = alignment
+        self._text_geometry.paragraph_mode = alignment.value
         self._sync_text_editor_style()
         self._emit_selected_text_style()
 
@@ -348,6 +393,60 @@ class CanvasView(QGraphicsView):
         self._sync_text_editor_style()
         self._emit_selected_text_style()
 
+    def set_text_character_settings(self, settings: dict[str, object]) -> None:
+        leading = settings.get("leading")
+        self._text_style.leading = None if leading is None else max(1.0, float(leading))
+        self._text_style.tracking = float(settings.get("tracking", self._text_style.tracking))
+        self._text_style.vertical_scale = max(
+            1.0, min(400.0, float(settings.get("vertical_scale", 100.0)))
+        )
+        self._text_style.horizontal_scale = max(
+            1.0, min(400.0, float(settings.get("horizontal_scale", 100.0)))
+        )
+        self._text_style.baseline_shift = float(settings.get("baseline_shift", 0.0))
+        self._text_style.bold = bool(settings.get("bold", self._text_style.bold))
+        self._text_style.italic = bool(settings.get("italic", self._text_style.italic))
+        self._text_style.underline = bool(settings.get("underline", self._text_style.underline))
+        self._text_style.strikeout = bool(settings.get("strikeout", self._text_style.strikeout))
+        self._text_style.capitalization = str(
+            settings.get("capitalization", self._text_style.capitalization)
+        )
+        self._text_style.script = str(settings.get("script", self._text_style.script))
+        self._text_layout.language = str(settings.get("language", self._text_layout.language))
+        self._text_layout.kerning_mode = str(
+            settings.get("kerning_mode", self._text_layout.kerning_mode)
+        )
+        self._text_layout.kerning_value = float(
+            settings.get("kerning_value", self._text_layout.kerning_value)
+        )
+        self._text_layout.features.kerning = self._text_layout.kerning_mode != "none"
+        self._sync_text_editor_style()
+        self._emit_selected_text_style()
+
+    def set_text_paragraph_settings(self, settings: dict[str, object]) -> None:
+        alignment = settings.get("alignment", self._text_alignment)
+        if isinstance(alignment, TextAlignment):
+            self._text_alignment = alignment
+        else:
+            try:
+                self._text_alignment = TextAlignment(str(alignment))
+            except ValueError:
+                self._text_alignment = TextAlignment.LEFT
+        self._text_geometry.alignment = self._text_alignment
+        self._text_geometry.paragraph_mode = str(
+            settings.get("paragraph_mode", self._text_alignment.value)
+        )
+        self._text_geometry.indent_left = float(settings.get("indent_left", 0.0))
+        self._text_geometry.indent_right = float(settings.get("indent_right", 0.0))
+        self._text_geometry.first_line_indent = float(settings.get("first_line_indent", 0.0))
+        self._text_geometry.space_before = max(0.0, float(settings.get("space_before", 0.0)))
+        self._text_geometry.space_after = max(0.0, float(settings.get("space_after", 0.0)))
+        self._text_layout.hyphenation = bool(settings.get("hyphenation", False))
+        if self._text_edit_session is not None:
+            self._copy_paragraph_geometry(self._text_geometry, self._text_edit_session.geometry)
+        self._sync_text_editor_style()
+        self._emit_selected_text_style()
+
     def set_text_state(
         self,
         style: TextStyle,
@@ -355,6 +454,7 @@ class CanvasView(QGraphicsView):
         layout: TextLayoutPreferences,
     ) -> None:
         self._text_style = style.copy()
+        self._text_geometry = geometry.copy()
         self._text_alignment = geometry.alignment
         self._text_direction = geometry.direction
         self._text_layout = layout.copy()
@@ -366,6 +466,7 @@ class CanvasView(QGraphicsView):
             if self._text_direction == TextDirection.TOP_TO_BOTTOM
             else TextDirection.TOP_TO_BOTTOM
         )
+        self._text_geometry.direction = self._text_direction
         self._sync_text_editor_style()
         self._emit_selected_text_style()
 
@@ -382,6 +483,7 @@ class CanvasView(QGraphicsView):
         geometry.box = QRectF(0, 0, max(1.0, box.width()), max(1.0, box.height()))
         geometry.alignment = self._text_alignment
         geometry.direction = self._text_direction
+        self._copy_paragraph_geometry(self._text_geometry, geometry)
 
         self._finish_text_editor(remove_only=True)
         if not text and session.layer_id is None:
@@ -468,6 +570,7 @@ class CanvasView(QGraphicsView):
             and self._text_editor_item is not None
         ):
             item.setVisible(False)
+            self._text_editor_item.setVisible(layer.effective_visible)
             self._sync_text_style_effects(layer)
             self._sync_text_editor_style()
         self._sync_layer_stack()
@@ -517,14 +620,24 @@ class CanvasView(QGraphicsView):
     def zoom_out(self) -> None:
         self.zoom_by(1 / 1.18)
 
-    def zoom_by(self, factor: float) -> None:
+    def zoom_by(self, factor: float, anchor_view_pos: QPointF | None = None) -> None:
         if self._canvas_item is None:
             return
 
         current = self.transform().m11()
         target = max(0.04, min(32.0, current * factor))
         adjusted_factor = target / current if current else target
+        if abs(adjusted_factor - 1.0) < 0.0001:
+            return
+
+        if anchor_view_pos is None:
+            anchor_view_pos = QPointF(self.viewport().rect().center())
+        anchor_point = anchor_view_pos.toPoint() if hasattr(anchor_view_pos, "toPoint") else anchor_view_pos
+        old_anchor = self.mapToScene(anchor_point)
         self.scale(adjusted_factor, adjusted_factor)
+        new_anchor = self.mapToScene(anchor_point)
+        new_center = self.mapToScene(self.viewport().rect().center())
+        self.centerOn(new_center + (old_anchor - new_anchor))
         self._fit_after_resize = False
         self.zoom_changed.emit(self.transform().m11())
 
@@ -540,7 +653,9 @@ class CanvasView(QGraphicsView):
         if self._canvas_item is None:
             return
 
+        old_center = self.mapToScene(self.viewport().rect().center())
         self.resetTransform()
+        self.centerOn(old_center)
         self._fit_after_resize = False
         self.zoom_changed.emit(1.0)
 
@@ -551,7 +666,7 @@ class CanvasView(QGraphicsView):
 
         if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
             factor = 1.18 if event.angleDelta().y() > 0 else 1 / 1.18
-            self.zoom_by(factor)
+            self.zoom_by(factor, self._event_pos(event))
             event.accept()
             return
 
@@ -679,7 +794,7 @@ class CanvasView(QGraphicsView):
                 return
             delta = scene_pos - interaction.start_scene_pos
             transform = interaction.start_transform.moved(delta.x(), delta.y())
-            self.layer_transform_changed.emit(interaction.layer_id, transform)
+            self._preview_layer_transform(interaction, transform)
         elif interaction.kind == "resize" and interaction.handle is not None:
             if interaction.start_transform is None or interaction.layer_id is None:
                 return
@@ -691,12 +806,12 @@ class CanvasView(QGraphicsView):
                 delta,
                 symmetric,
             )
-            self.layer_transform_changed.emit(interaction.layer_id, transform)
+            self._preview_layer_transform(interaction, transform)
         elif interaction.kind == "rotate":
             if interaction.start_transform is None or interaction.layer_id is None:
                 return
             transform = self._rotated_transform(interaction, scene_pos)
-            self.layer_transform_changed.emit(interaction.layer_id, transform)
+            self._preview_layer_transform(interaction, transform)
         elif interaction.kind == "selection_draw":
             self._update_selection_draw(interaction, scene_pos, event.modifiers())
         elif interaction.kind == "selection_lasso":
@@ -761,7 +876,9 @@ class CanvasView(QGraphicsView):
         elif interaction.kind == "text_box":
             self._finish_text_box(interaction, scene_pos)
         elif interaction.kind in {"text_move", "text_resize", "text_rotate"}:
-            pass
+            self._finish_interactive_transform(interaction, commit=True)
+        elif interaction.kind in {"move", "resize", "rotate"}:
+            self._finish_interactive_transform(interaction, commit=True)
 
         self._interaction = None
         self._clear_selection_preview()
@@ -788,6 +905,10 @@ class CanvasView(QGraphicsView):
                 self.commit_text_edit()
                 event.accept()
                 return
+        elif event.key() == Qt.Key.Key_Delete and self._selected_layer_id is not None:
+            self.layer_delete_requested.emit(self._selected_layer_id)
+            event.accept()
+            return
         self._update_idle_tool_overlays(QApplication.keyboardModifiers(), self._last_scene_pos)
         super().keyPressEvent(event)
 
@@ -1042,6 +1163,7 @@ class CanvasView(QGraphicsView):
             height,
         )
         self._text_style = layer.text.style.copy()
+        self._text_geometry = layer.text.geometry.copy()
         self._text_layout = layer.text.layout.copy()
         self._text_alignment = layer.text.geometry.alignment
         self._text_direction = layer.text.geometry.direction
@@ -1067,6 +1189,7 @@ class CanvasView(QGraphicsView):
     ) -> None:
         self._finish_text_editor(remove_only=True)
         self._text_style = style.copy()
+        self._text_geometry = geometry.copy()
         self._text_alignment = geometry.alignment
         self._text_direction = geometry.direction
 
@@ -1078,6 +1201,10 @@ class CanvasView(QGraphicsView):
         item.setTransformOriginPoint(max(1.0, box.width()) / 2, max(1.0, box.height()) / 2)
         item.setRotation(rotation_degrees)
         item.set_frame_rect(QRectF(0, 0, max(1.0, box.width()), max(1.0, box.height())))
+        if self._document is not None:
+            item.set_canvas_rect(
+                QRectF(0, 0, self._document.canvas_width, self._document.canvas_height)
+            )
         item.commit_requested.connect(self.commit_text_edit)
         item.cancel_requested.connect(self.cancel_text_edit)
         item.document().contentsChanged.connect(self._emit_text_content_changed)
@@ -1142,7 +1269,7 @@ class CanvasView(QGraphicsView):
             selected_item is None
             or selected_item.layer.kind != "text"
             or selected_item.layer.text is None
-            or not selected_item.layer.visible
+            or not selected_item.layer.effective_visible
         ):
             return None
 
@@ -1204,6 +1331,9 @@ class CanvasView(QGraphicsView):
         transform = self._current_text_editor_transform()
         if transform is None:
             return
+        if self._text_editor_item is not None:
+            mode = "rotate" if hit == "rotate" else "move" if hit == "move" else "resize"
+            self._text_editor_item.begin_interactive_transform(mode)
         if hit == "rotate":
             self._interaction = _Interaction(
                 kind="text_rotate",
@@ -1272,13 +1402,24 @@ class CanvasView(QGraphicsView):
         width = max(12.0, abs(transform.width))
         height = max(12.0, abs(transform.height))
         top_left = QPointF(transform.center_x - width / 2, transform.center_y - height / 2)
-        self._text_editor_item.prepareGeometryChange()
-        self._text_editor_item.setPos(top_left)
-        self._text_editor_item.setTextWidth(width)
-        self._text_editor_item.setTransformOriginPoint(width / 2, height / 2)
-        self._text_editor_item.setRotation(transform.rotation_degrees)
-        self._text_editor_item.set_frame_rect(QRectF(0, 0, width, height))
-        self._sync_text_editor_style()
+        frame = self._text_editor_item.frame_rect()
+        size_changed = (
+            abs(frame.width() - width) > 0.01
+            or abs(frame.height() - height) > 0.01
+        )
+        position_changed = (self._text_editor_item.pos() - top_left).manhattanLength() > 0.01
+        rotation_changed = abs(self._text_editor_item.rotation() - transform.rotation_degrees) > 0.001
+
+        if position_changed:
+            self._text_editor_item.setPos(top_left)
+        if size_changed:
+            self._text_editor_item.setTextWidth(width)
+            self._text_editor_item.setTransformOriginPoint(width / 2, height / 2)
+            self._text_editor_item.set_frame_rect(QRectF(0, 0, width, height))
+        if rotation_changed:
+            self._text_editor_item.setRotation(transform.rotation_degrees)
+        if size_changed and not self._text_editor_item.is_interactive_resize():
+            self._sync_text_editor_style()
 
     def _resized_text_transform(
         self,
@@ -1326,20 +1467,61 @@ class CanvasView(QGraphicsView):
         if self._text_editor_item is None:
             return
 
-        font = QFont(self._text_style.font_family)
-        font.setPointSizeF(max(1.0, self._text_style.font_size))
-        font.setBold(self._text_style.bold)
-        font.setItalic(self._text_style.italic)
-        font.setUnderline(self._text_style.underline)
-        self._text_editor_item.setFont(font)
-        self._text_editor_item.setDefaultTextColor(self._effective_text_editor_color())
+        text_data = self._current_text_editor_data()
+        if text_data is None:
+            return
+
+        frame = self._text_editor_item.frame_rect()
+        frame_width = (
+            frame.width()
+            if not frame.isNull()
+            else max(1.0, self._text_editor_item.textWidth())
+        )
+        padding = max(0.0, text_data.geometry.padding)
+        self._text_editor_item.document().setUseDesignMetrics(
+            self._text_style.anti_alias == TextAntiAliasMode.SMOOTH
+        )
+        self._text_editor_item.document().setDocumentMargin(padding)
+        self._text_editor_item.setTextWidth(max(1.0, frame_width - padding * 2))
+
+        font = self._text_engine.font_for_text(text_data)
+        self._text_editor_item.set_text_appearance(
+            font,
+            self._effective_text_editor_color(),
+        )
 
         option = self._text_editor_item.document().defaultTextOption()
+        option.setWrapMode(
+            QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere
+            if self._text_layout.hyphenation
+            else QTextOption.WrapMode.WordWrap
+        )
+        option.setUseDesignMetrics(self._text_style.anti_alias == TextAntiAliasMode.SMOOTH)
         option.setAlignment(self._qt_text_alignment(self._text_alignment))
+        if self._text_direction == TextDirection.RIGHT_TO_LEFT:
+            option.setTextDirection(Qt.LayoutDirection.RightToLeft)
+        elif self._text_direction == TextDirection.LEFT_TO_RIGHT:
+            option.setTextDirection(Qt.LayoutDirection.LeftToRight)
+        else:
+            option.setTextDirection(Qt.LayoutDirection.LayoutDirectionAuto)
         self._text_editor_item.document().setDefaultTextOption(option)
 
+        cursor = QTextCursor(self._text_editor_item.document())
+        cursor.select(QTextCursor.SelectionType.Document)
+        block_format = QTextBlockFormat()
+        block_format.setLeftMargin(text_data.geometry.indent_left)
+        block_format.setRightMargin(text_data.geometry.indent_right)
+        block_format.setTextIndent(text_data.geometry.first_line_indent)
+        block_format.setTopMargin(text_data.geometry.space_before)
+        block_format.setBottomMargin(text_data.geometry.space_after)
+        if self._text_style.leading is not None:
+            block_format.setLineHeight(
+                max(1.0, self._text_style.leading),
+                QTextBlockFormat.LineHeightTypes.FixedHeight.value,
+            )
+        cursor.mergeBlockFormat(block_format)
+
         rect = self._text_editor_item.boundingRect()
-        frame = self._text_editor_item.frame_rect()
         document_size = self._text_editor_item.document().size()
         frame_height = frame.height() if not frame.isNull() else rect.height()
         overflow = document_size.height() > frame_height + 2
@@ -1347,11 +1529,12 @@ class CanvasView(QGraphicsView):
             QRectF(
                 0,
                 0,
-                max(1.0, self._text_editor_item.textWidth()),
+                max(1.0, frame_width),
                 max(1.0, frame_height),
             ),
             overflow,
         )
+        self._sync_text_editor_vector_styles()
 
     def _effective_text_editor_color(self) -> QColor:
         color = QColor(self._text_style.color)
@@ -1410,7 +1593,7 @@ class CanvasView(QGraphicsView):
             if self._document is not None
             else None
         )
-        item.setVisible(visible and bool(layer is None or layer.visible))
+        item.setVisible(visible and bool(layer is None or layer.effective_visible))
         if visible and self._text_style_effects_item is not None:
             self._text_style_effects_item.set_layer(None)
         elif not visible:
@@ -1424,6 +1607,12 @@ class CanvasView(QGraphicsView):
         if self._text_edit_session is None or self._text_edit_session.layer_id != layer.id:
             return
 
+        if layer.kind == "text" and self._text_editor_item is not None:
+            if self._text_style_effects_item is not None:
+                self._text_style_effects_item.set_layer(None)
+            self._sync_text_editor_vector_styles()
+            return
+
         canvas_rect = QRectF(0, 0, self._document.canvas_width, self._document.canvas_height)
         if self._text_style_effects_item is None:
             self._text_style_effects_item = LayerStyleEffectsItem(canvas_rect)
@@ -1434,9 +1623,77 @@ class CanvasView(QGraphicsView):
         if source_item is not None:
             self._text_style_effects_item.setZValue(source_item.zValue())
 
+    def _sync_text_editor_vector_styles(self) -> None:
+        if self._text_editor_item is None:
+            return
+        layer = None
+        if (
+            self._document is not None
+            and self._text_edit_session is not None
+            and self._text_edit_session.layer_id is not None
+        ):
+            layer = self._document.layer_by_id(self._text_edit_session.layer_id)
+
+        styles = []
+        if layer is not None and layer.styles.visible:
+            styles = [
+                style
+                for style in layer.styles.styles
+                if style.enabled and style.visible
+            ]
+        text_data = self._current_text_editor_data()
+        frame = self._text_editor_item.frame_rect()
+        needs_vector_path = bool(styles) or (
+            abs(self._text_style.vertical_scale - 100.0) > 0.01
+            or abs(self._text_style.baseline_shift) > 0.01
+            or self._text_style.script != "normal"
+            or self._text_layout.kerning_mode == "optical"
+            or self._text_geometry.paragraph_mode
+            in {"justify_center", "justify_right", "justify_all"}
+        )
+        text_path = (
+            self._text_engine.render_path(text_data, frame.size().toSize())
+            if needs_vector_path and text_data is not None and not frame.isNull()
+            else None
+        )
+        self._text_editor_item.set_vector_style_effects(
+            styles,
+            self._text_style.anti_alias,
+            self._text_style.color,
+            text_path,
+        )
+
     def _emit_text_content_changed(self) -> None:
         if self._text_editor_item is not None:
             self.text_content_changed.emit(self._text_editor_item.toPlainText())
+            self._sync_text_editor_vector_styles()
+
+    def _current_text_editor_data(self) -> TextLayerData | None:
+        if self._text_editor_item is None:
+            return None
+
+        frame = self._text_editor_item.frame_rect()
+        if frame.isNull():
+            frame = QRectF(
+                0,
+                0,
+                max(1.0, self._text_editor_item.textWidth()),
+                max(1.0, self._text_style.font_size * 1.55),
+            )
+        geometry = (
+            self._text_edit_session.geometry.copy()
+            if self._text_edit_session is not None
+            else TextGeometry(QRectF(frame))
+        )
+        geometry.box = QRectF(0, 0, max(1.0, frame.width()), max(1.0, frame.height()))
+        geometry.alignment = self._text_alignment
+        geometry.direction = self._text_direction
+        return TextLayerData(
+            TextContent(self._text_editor_item.toPlainText()),
+            self._text_style.copy(),
+            geometry,
+            self._text_layout.copy(),
+        )
 
     def _text_editor_scene_rect(self) -> QRectF:
         if self._text_editor_item is None:
@@ -1471,11 +1728,11 @@ class CanvasView(QGraphicsView):
             self._text_box_preview_item = None
 
     def _current_text_geometry(self, box: QRectF) -> TextGeometry:
-        return TextGeometry(
-            QRectF(0, 0, max(1.0, box.width()), max(1.0, box.height())),
-            alignment=self._text_alignment,
-            direction=self._text_direction,
-        )
+        geometry = self._text_geometry.copy()
+        geometry.box = QRectF(0, 0, max(1.0, box.width()), max(1.0, box.height()))
+        geometry.alignment = self._text_alignment
+        geometry.direction = self._text_direction
+        return geometry
 
     def _emit_selected_text_style(self) -> None:
         if self._text_editor_item is not None:
@@ -1488,12 +1745,21 @@ class CanvasView(QGraphicsView):
         geometry = layer.text.geometry.copy()
         geometry.alignment = self._text_alignment
         geometry.direction = self._text_direction
+        self._copy_paragraph_geometry(self._text_geometry, geometry)
         self.text_layer_style_requested.emit(
             layer.id,
             self._text_style.copy(),
             self._text_layout.copy(),
             geometry,
         )
+
+    def _copy_paragraph_geometry(self, source: TextGeometry, target: TextGeometry) -> None:
+        target.indent_left = source.indent_left
+        target.indent_right = source.indent_right
+        target.first_line_indent = source.first_line_indent
+        target.space_before = source.space_before
+        target.space_after = source.space_after
+        target.paragraph_mode = source.paragraph_mode
 
     def _text_mask_selection(
         self,
@@ -1503,8 +1769,7 @@ class CanvasView(QGraphicsView):
         geometry: TextGeometry,
     ) -> SelectionModel:
         path = QPainterPath()
-        font = QFont(style.font_family)
-        font.setPointSizeF(max(1.0, style.font_size))
+        font = text_style_font(style)
         line_height = style.leading or style.font_size * 1.35
 
         if geometry.direction == TextDirection.TOP_TO_BOTTOM:
@@ -1555,6 +1820,7 @@ class CanvasView(QGraphicsView):
         return Qt.AlignmentFlag.AlignLeft
 
     def _start_move_interaction(self, item: LayerGraphicsItem, scene_pos: QPointF) -> None:
+        item.begin_interactive_transform()
         self._interaction = _Interaction(
             kind="move",
             layer_id=item.layer_id,
@@ -1568,6 +1834,7 @@ class CanvasView(QGraphicsView):
         handle: str,
         scene_pos: QPointF,
     ) -> None:
+        item.begin_interactive_transform()
         if handle == "rotate":
             self._interaction = _Interaction(
                 kind="rotate",
@@ -1586,6 +1853,54 @@ class CanvasView(QGraphicsView):
             start_transform=item.layer.transform.copy(),
             handle=handle,
         )
+
+    def _preview_layer_transform(
+        self,
+        interaction: _Interaction,
+        transform: LayerTransform,
+    ) -> None:
+        if self._document is None or interaction.layer_id is None:
+            return
+        layer = self._document.layer_by_id(interaction.layer_id)
+        item = self._layer_items.get(interaction.layer_id)
+        if layer is None or item is None:
+            return
+
+        preview = transform.copy()
+        interaction.current_transform = preview
+        layer.transform = preview
+        item.sync_transform_from_model()
+
+    def _finish_interactive_transform(
+        self,
+        interaction: _Interaction,
+        *,
+        commit: bool,
+    ) -> None:
+        if interaction.kind in {"move", "resize", "rotate"}:
+            item = (
+                self._layer_items.get(interaction.layer_id)
+                if interaction.layer_id is not None
+                else None
+            )
+            if item is not None:
+                item.end_interactive_transform()
+            if (
+                commit
+                and interaction.layer_id is not None
+                and interaction.current_transform is not None
+            ):
+                self.layer_transform_changed.emit(
+                    interaction.layer_id,
+                    interaction.current_transform.copy(),
+                )
+            return
+
+        if interaction.kind in {"text_move", "text_resize", "text_rotate"}:
+            if self._text_editor_item is not None:
+                self._text_editor_item.end_interactive_transform()
+                if interaction.kind == "text_resize":
+                    self._sync_text_editor_style()
 
     def _update_selection_draw(
         self,
@@ -2136,7 +2451,7 @@ class CanvasView(QGraphicsView):
         if self._document is None or self._selected_layer_id is None:
             return False
         layer = self._document.layer_by_id(self._selected_layer_id)
-        return bool(layer is not None and layer.visible)
+        return bool(layer is not None and layer.effective_visible)
 
     def _top_layer_at(self, scene_pos: QPointF) -> LayerGraphicsItem | None:
         if self._document is None:
@@ -2218,20 +2533,14 @@ class CanvasView(QGraphicsView):
             text_layout = block.layout()
             for index in range(text_layout.lineCount()):
                 line = text_layout.lineAt(index)
-                line_rect = line.naturalTextRect().translated(block_rect.topLeft())
+                top_left = block_rect.topLeft() + line.position()
+                line_rect = QRectF(0, top_left.y(), max(1.0, width), line.height())
                 rects.append(line_rect)
             block = block.next()
         return tuple(rects)
 
     def _font_from_text_style(self, style: TextStyle) -> QFont:
-        font = QFont(style.font_family)
-        font.setPointSizeF(max(1.0, style.font_size))
-        font.setBold(style.bold)
-        font.setItalic(style.italic)
-        font.setUnderline(style.underline)
-        if style.tracking:
-            font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, style.tracking)
-        return font
+        return text_style_font(style)
 
     def _display_text_for_direction(self, text: str, direction: TextDirection) -> str:
         if direction != TextDirection.TOP_TO_BOTTOM:

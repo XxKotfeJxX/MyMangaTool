@@ -74,16 +74,19 @@ class GradientRenderer:
         return stops[-1].opacity
 
     def _gradient_for_rect(self, value: GradientValue, rect: QRectF):
+        center = QPointF(
+            rect.left() + rect.width() * value.center_x / 100.0,
+            rect.top() + rect.height() * value.center_y / 100.0,
+        )
         if value.gradient_type == GradientType.RADIAL:
             radius = max(rect.width(), rect.height()) / 2
-            return QRadialGradient(rect.center(), radius)
+            return QRadialGradient(center, radius)
 
         if value.gradient_type in {GradientType.CONIC, GradientType.ANGULAR}:
-            return QConicalGradient(rect.center(), -float(value.angle))
+            return QConicalGradient(center, -float(value.angle))
 
         angle = radians(float(value.angle) % 360)
         direction = QPointF(sin(angle), -cos(angle))
-        center = rect.center()
         extent = abs(direction.x()) * rect.width() / 2 + abs(direction.y()) * rect.height() / 2
         start = center - direction * extent
         end = center + direction * extent
