@@ -1,23 +1,46 @@
 # MyMangaTool
 
-Легкий редактор зображень для роботи з мангою на PySide6.
+A lightweight desktop image editor focused on manga production workflows.
+MyMangaTool is built with Python and PySide6 and supports both common raster
+images and layered PSD/PSB documents.
 
-## Запуск
+## Current capabilities
 
-```powershell
-.\run.ps1
+- open PNG, JPEG, PSD, and PSB files;
+- inspect and manipulate layers;
+- move, resize, and rotate content;
+- rectangular selection with add, subtract, and intersect modes;
+- zoom, fit-to-view, 100% view, and hand panning;
+- Photoshop-compatible style and text experiments;
+- export to PNG, JPEG, and PSD.
+
+## Requirements
+
+- Python 3.13+
+- Windows, Linux, or macOS with a Qt-compatible desktop environment
+
+## Setup
+
+```bash
+python -m venv .venv
+python -m pip install -r requirements.txt
 ```
 
-Скрипт використовує наявне Qt-середовище `D:\Student\Qt`.
+Activate the environment before installing dependencies. The package uses a
+`src/` layout, so set `PYTHONPATH=src` when running directly:
 
-## Зараз є
+```bash
+python -m my_manga_tool
+```
 
-- Відкриття звичайних растрових зображень через Qt.
-- Відкриття `.psd` і `.psb` через `psd-tools`.
-- Біле полотно під шарами з розміром відкритого зображення.
-- Верхнє меню, ліва панель інструментів, центральне полотно, права робоча панель.
-- Зум, fit-to-view, 100%, Ctrl+wheel, hand-pan.
-- Move tool: вибір верхнього шару, drag, resize з Alt-симетрією, rotate-handle.
-- Прямокутне виділення з replace/add/subtract/intersect через Shift/Alt.
-- Групована ліва панель інструментів із flyout, color swatch і піпеткою.
-- Збереження у JPEG, PNG і PSD.
+## Tests
+
+```bash
+python -m unittest discover -s tests -p "test_*.py"
+```
+
+Headless environments should set `QT_QPA_PLATFORM=offscreen`.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
